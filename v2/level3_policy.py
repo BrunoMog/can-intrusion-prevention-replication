@@ -104,11 +104,20 @@ class Stage2CrossIdHybrid:
         return self.base.commit_live_benign(can_id, ts_ns, payload_8, seq=seq)
 
     def eval_l3_snapshot_only(
-        self, can_id: int, l3_snapshot: Optional[ImmutableL3Snapshot]
+        self,
+        can_id: int,
+        l3_snapshot: Optional[ImmutableL3Snapshot],
+        min_quorum_partners: int = 2,
     ) -> Tuple[int, float, str]:
-        """Evaluate Cross-ID contradiction strictly from immutable `l3_snapshot` (zero KV access!)."""
+        """Evaluate Cross-ID contradiction strictly from immutable `l3_snapshot` (zero KV access!).
+
+        Enforces Byzantine Quorum (`valid_partners_count >= min_quorum_partners`, default 2)
+        so a 1-vs-1 tie between two nodes can NEVER falsely blame or Bus-Off a healthy partner.
+        """
         if l3_snapshot is None or not l3_snapshot.l3_available:
             return 0, 0.20, "S2_L3_UNAVAIL"
+        if int(l3_snapshot.valid_partners_count) < int(min_quorum_partners):
+            return 0, 0.20, "S2_L3_NO_QUORUM"
         tau_soft = self.tau_l3_soft_by_cid.get(int(can_id))
         tau_s2 = self.tau_l3_s2_by_cid.get(int(can_id))
         if tau_soft is None or tau_s2 is None:
@@ -163,6 +172,7 @@ class Marco3Config:
     """Policy parameters for Level 3 Cross-ID integrated with Marco 2 (`AR4_i16_k2`)."""
 
     k_confirm_l3: int = 2
+    min_quorum_partners: int = 2                 # Byzantine quorum: >=2 independent witnesses required
     t1_local_suspect_window_ns: int = 2_000_000  # 2 ms T1->T2 micro-window
     enable_l3_guard: bool = True
     enable_blame_isolation: bool = True
@@ -235,6 +245,7 @@ class Level3CrossIdPolicy(Marco2IntegratedPolicy):
         self.l3_phase_a_available = 0
         self.l3_valid_zero_fallbacks = 0
         self.l3_soft_triggers = 0
+        self.l3_quorum_suppressed = 0
         self.l3_guard_blocks = 0
         self.l3_guard_self_heals = 0
         self.l3_s2_confirmations = 0
@@ -252,8 +263,10 @@ class Level3CrossIdPolicy(Marco2IntegratedPolicy):
         return int(np.clip(3.0 * mu_dt, 150_000_000.0, 1_000_000_000.0))
 
     def _guard_ttl_l3_ns(self, cid: int) -> int:
+        # Floor = 100 ms (>= 2x CAN 2.0A 50 ms Bus-Off recovery cooldown so guard never
+        # expires while attacker ECU recovers from Bus-Off; instant self-heal on R_L3 <= tau!)
         mu_dt = self.stage2_xid.mu_dt_ns_by_cid.get(cid, 20_000_000.0)
-        return int(np.clip(2.5 * mu_dt, 30_000_000.0, 650_000_000.0))
+        return int(np.clip(2.5 * mu_dt, 100_000_000.0, 650_000_000.0))
 
     def _bump_confirm_adaptive(
         self, table: Dict[int, Tuple[int, int]], cid: int, now_ns: int, win_ns: int
@@ -341,7 +354,9 @@ class Level3CrossIdPolicy(Marco2IntegratedPolicy):
             # T8 BLOCKING CONTRACT: Evaluate Cross-ID confirmation strictly AT `done_t`
             # using EXCLUSIVELY the immutable `snap` captured at `frame_seq` (zero KV access!)
             if is_anom == 0 and (not from_shadow) and bool(src_mask & SRC_R_L3):
-                l3_anom, l3_sc, l3_rsn = self.stage2_xid.eval_l3_snapshot_only(cid, snap)
+                l3_anom, l3_sc, l3_rsn = self.stage2_xid.eval_l3_snapshot_only(
+                    cid, snap, min_quorum_partners=self.m3_cfg.min_quorum_partners
+                )
                 if l3_anom == 1:
                     is_anom = 1
                     s2_score = l3_sc
@@ -618,16 +633,23 @@ class Level3CrossIdPolicy(Marco2IntegratedPolicy):
                                 break
 
         # 4b. Level 3 O(1) Cross-ID residual check (BEFORE Cache2_ALLOW!)
+        #     Enforces Byzantine Quorum (`valid_partners_count >= min_quorum_partners`, default 2)
+        #     so a 1-vs-1 tie can NEVER arm suspect_masked or L3_CROSSID_GUARD_BLOCK on a healthy ECU!
         z_l3 = L1_ZONE_SAFE
         used_l3_b1 = False
         if self._cur_l3_a is not None and self._cur_l3_a.l3_available and ra.slot >= 0:
             used_l3_b1 = True
             rb3 = self.l3.eval_phase_b1(ra.slot, cid, seq_t, p5, self._cur_l3_a)
             self._cur_l3_snap = ImmutableL3Snapshot.from_c(rb3.snapshot)
+            has_quorum = int(rb3.valid_partners_count) >= int(self.m3_cfg.min_quorum_partners)
             if rb3.l3_zone >= L3_ZONE_SOFT:
-                z_l3 = L1_ZONE_SOFT
-                self._cur_src_mask |= SRC_R_L3
-                self.l3_soft_triggers += 1
+                if has_quorum:
+                    z_l3 = L1_ZONE_SOFT
+                    self._cur_src_mask |= SRC_R_L3
+                    self.l3_soft_triggers += 1
+                else:
+                    # 1-vs-1 tie without quorum: log telemetry only, never blame/block!
+                    self.l3_quorum_suppressed += 1
             else:
                 # Instant self-healing: clear any active L3 guard on the first coherent frame!
                 if cid in self._id_l3_guard_until_ns:
@@ -790,6 +812,7 @@ class Level3CrossIdPolicy(Marco2IntegratedPolicy):
                 "l3_phase_a_available": self.l3_phase_a_available,
                 "l3_valid_zero_fallbacks": self.l3_valid_zero_fallbacks,
                 "l3_soft_triggers": self.l3_soft_triggers,
+                "l3_quorum_suppressed": self.l3_quorum_suppressed,
                 "l3_guard_blocks": self.l3_guard_blocks,
                 "l3_guard_self_heals": self.l3_guard_self_heals,
                 "l3_s2_confirmations": self.l3_s2_confirmations,

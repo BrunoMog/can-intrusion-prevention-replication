@@ -1032,11 +1032,97 @@ class FittedLevel3Artifacts:
     attn_params: Optional[Dict[str, Any]] = None  # Saved to clone identically into FIFO-16
 
 
+def _refine_ctx_for_active_bytes(
+    ctx: CrossIdContextData,
+    active_bytes_by_slot: Dict[int, List[int]],
+    r2_partner_min: float = 0.50,
+) -> Optional[CrossIdContextData]:
+    """Re-prune stale partners strictly on `B1_fit -> B1_select` using surviving active bytes.
+
+    Eliminates stale partners that only predicted a candidate byte later dropped by `B1_select`
+    (e.g., `0x3F9` on `0x0C9` after `0x0C9:D1` is dropped leaving only `0x0C9:D4`), while
+    preserving all candidate slots and `candidate_targets` so multi-task regularization of
+    `W_K`/`W_V` is unchanged and Pass 2 never overfits `B1_fit`.
+    Returns a refined `CrossIdContextData` ONLY if at least one slot actually dropped a partner.
+    """
+    changed = False
+    new_cands: Dict[int, List[int]] = {sl: list(bs) for sl, bs in ctx.candidate_targets.items()}
+    new_partners: Dict[int, List[int]] = {sl: list(ps) for sl, ps in ctx.partner_slots.items()}
+    new_tensors: Dict[str, Dict[int, Dict[str, np.ndarray]]] = {
+        sp_key: dict(ctx.tensors[sp_key]) for sp_key in ("fit", "select", "cal", "bloco2")
+    }
+
+    for sl, act_bytes in sorted(active_bytes_by_slot.items()):
+        if not act_bytes:
+            continue
+        fd = ctx.tensors["fit"].get(sl)
+        sd = ctx.tensors["select"].get(sl)
+        ps = ctx.partner_slots.get(sl, [])
+        if fd is None or sd is None or not ps:
+            continue
+
+        keep_idx: List[int] = []
+        for p_i in range(len(ps)):
+            ok_f = fd["M"][:, p_i]
+            ok_s = sd["M"][:, p_i]
+            if int(np.sum(ok_f)) < 20 or int(np.sum(ok_s)) < 15:
+                continue
+            Wp, bp = _fit_ridge_matrix(fd["X"][ok_f, p_i, :], fd["Y"][ok_f, :], lam=10.0)
+            pred_s = sd["X"][ok_s, p_i, :] @ Wp.T + bp[None, :]
+            best_r2 = -99.0
+            for b in act_bytes:
+                yt = sd["Y"][ok_s, b].astype(np.float64)
+                ss_tot = float(np.sum((yt - yt.mean()) ** 2))
+                if ss_tot < 1e-6:
+                    continue
+                r2_p = 1.0 - float(np.sum((yt - pred_s[:, b].astype(np.float64)) ** 2)) / ss_tot
+                if r2_p > best_r2:
+                    best_r2 = r2_p
+            if best_r2 >= r2_partner_min:
+                keep_idx.append(p_i)
+
+        if not keep_idx or len(keep_idx) >= len(ps):
+            continue
+        changed = True
+        new_partners[sl] = [ps[i] for i in keep_idx]
+        k_arr = np.asarray(keep_idx, dtype=np.int32)
+        for sp_key in ("fit", "select", "cal", "bloco2"):
+            d_sp = ctx.tensors[sp_key].get(sl)
+            if d_sp is None:
+                continue
+            M_new = d_sp["M"][:, k_arr]
+            any_v = np.any(M_new, axis=1)
+            if np.any(any_v):
+                new_tensors[sp_key][sl] = {
+                    "X": np.ascontiguousarray(d_sp["X"][any_v][:, k_arr, :]),
+                    "M": np.ascontiguousarray(M_new[any_v]),
+                    "A_ms": np.ascontiguousarray(d_sp["A_ms"][any_v][:, k_arr]),
+                    "Y": np.ascontiguousarray(d_sp["Y"][any_v]),
+                    "ts": np.ascontiguousarray(d_sp["ts"][any_v]),
+                }
+
+    if not changed:
+        return None
+
+    return CrossIdContextData(
+        id_to_slot=dict(ctx.id_to_slot),
+        slot_to_id=dict(ctx.slot_to_id),
+        slot_mu=dict(ctx.slot_mu),
+        slot_inv_std=dict(ctx.slot_inv_std),
+        slot_mu_dt_ns=dict(ctx.slot_mu_dt_ns),
+        slot_t_max_ns=dict(ctx.slot_t_max_ns),
+        candidate_targets=new_cands,
+        partner_slots=new_partners,
+        tensors=new_tensors,
+    )
+
+
 def fit_level3_linear(
     split: ChronoSplit,
     id_to_slot: Dict[int, int],
     ctx: Optional[CrossIdContextData] = None,
     eps_res: float = 0.5,
+    _refine_pass: bool = True,
 ) -> FittedLevel3Artifacts:
     """Fit and calibrate `L3_LINEAR` strictly on `B1_fit -> B1_select -> B1_cal -> Bloco 2`."""
     if ctx is None:
@@ -1104,6 +1190,12 @@ def fit_level3_linear(
         }
         if mask != 0:
             cal_records.append((sl, ps, W_full, b_full, mask, sigma_l3, tau_soft, tau_s2))
+
+    if _refine_pass and cal_records:
+        act_map = {sl: [b for b in range(5) if mask & (1 << b)] for sl, _ps, _W, _b, mask, _sg, _ts, _t2 in cal_records}
+        ctx_ref = _refine_ctx_for_active_bytes(ctx, act_map)
+        if ctx_ref is not None:
+            return fit_level3_linear(split, id_to_slot, ctx=ctx_ref, eps_res=eps_res, _refine_pass=False)
 
     eng = Level3CrossIdC(
         variant=L3_VAR_LINEAR,
@@ -1192,6 +1284,7 @@ def fit_level3_attn(
     max_epochs: int = 60,
     patience: int = 8,
     p_drop: float = 0.15,
+    _refine_pass: bool = True,
 ) -> FittedLevel3Artifacts:
     """Reproducible pure-NumPy Adam trainer for `L3_ATTN` per `docs/marco3_spec.md` Section 2.2."""
     if ctx is None:
@@ -1508,6 +1601,16 @@ def fit_level3_attn(
             }
             saved_per_slot[sl] = rec
             cal_records.append((sl, rec))
+
+    if _refine_pass and cal_records:
+        act_map = {sl: [b for b in range(5) if rec["mask"] & (1 << b)] for sl, rec in cal_records}
+        ctx_ref = _refine_ctx_for_active_bytes(ctx, act_map)
+        if ctx_ref is not None:
+            return fit_level3_attn(
+                split, id_to_slot, ctx=ctx_ref, eps_res=eps_res, seed=seed,
+                lr=lr, l2_reg=l2_reg, batch_size=batch_size, max_epochs=max_epochs,
+                patience=patience, p_drop=p_drop, _refine_pass=False,
+            )
 
     eng = Level3CrossIdC(
         variant=L3_VAR_ATTN,

@@ -659,6 +659,51 @@ class TestMarco3Contracts(unittest.TestCase):
             self.assertEqual(m.benign_ecu_bus_off_events, 0, f"Benign Bus-Off latch-up on 0x{target_cid:03X}!")
             self.assertGreaterEqual(pol.l3_guard_self_heals, 1, f"Guard did not self-heal on 0x{target_cid:03X}")
 
+    def test_t11_byzantine_quorum_prevents_1v1_blame_inversion(self) -> None:
+        """T11: Under 1-vs-1 tie (`valid_partners_count == 1`), L3 MUST NOT arm suspect_masked or guard;
+        also verifies `TTL_L3_guard >= 100 ms` (>= 2x CAN 2.0A 50 ms Bus-Off recovery cooldown)."""
+        sp = _make_synthetic_coupled_split(n_train=400, n_cal=100, n_test=100)
+        art_l1 = fit_and_calibrate_level0_level1(sp, id_mode=L1_MODE_OPEN_PNP, alpha_hard_total=0.0001)
+        art_l1.tau_l0_hard_q8 = 0
+        its = art_l1.l1_engine.id_to_slot
+        s2_base = Stage2TemporalHybrid(sp, its)
+        l3_eng = _build_handcrafted_l3_attn(its, tau_soft=3.0, tau_s2=4.0)
+        s2_xid = build_stage2_cross_id_hybrid(s2_base, l3_eng)
+        caches = IpsCachesC11(128, 64, 64, 64, 64)
+        pol = Level3CrossIdPolicy(
+            art_l1, s2_xid, None, l3_eng, caches,
+            m3_cfg=Marco3Config(k_confirm_l3=2, min_quorum_partners=2),
+        )
+        pol.override_s2_fn = lambda cid, p8, ts_ns, g_eff: (0, 0.25, "S2_BASE_OK")
+
+        # Verify TTL_L3_guard floor >= 100 ms (>= 2x 50 ms Bus-Off recovery cooldown)
+        self.assertGreaterEqual(pol._guard_ttl_l3_ns(0x100), 100_000_000)
+
+        # Commit ONLY 1 partner (0x101) — partner 0x102 is silent (valid_partners_count == 1)!
+        t0 = 10_000_000_000
+        p120 = bytes([120, 20, 20, 30, 40, 50, 60, 70])
+        p40 = bytes([40, 10, 20, 30, 40, 50, 60, 70])
+        l3_eng.t2_commit_kv(its[0x101], 1, t0 - 1_000_000, p120, clear_suspect=True)
+
+        # Send 5 contradicting frames of 0x100 with ONLY 1 witness (1-vs-1 tie!)
+        for k in range(5):
+            tk = t0 + k * 12_500_000
+            pol.advance_time(tk)
+            l3_eng.t2_commit_kv(its[0x101], 2 + 2 * k, tk - 500_000, p120, clear_suspect=True)
+            pol.on_phase_a(PhaseAInfo(frame_seq=3 + 2 * k, ts_ns=tk, can_id=0x100))
+            b1 = pol.on_phase_b1(PhaseB1Info(frame_seq=3 + 2 * k, ts_ns=tk, can_id=0x100, prefix_5=p40[:5]))
+            self.assertNotEqual(b1.reason, "L3_CROSSID_GUARD_BLOCK")
+            pol.advance_time(tk + 500_000)
+
+        # 1-vs-1 tie MUST be suppressed by Byzantine Quorum (never confirm, never block!)
+        self.assertGreaterEqual(pol.l3_quorum_suppressed, 5)
+        self.assertEqual(pol.l3_s2_confirmations, 0)
+        self.assertEqual(pol.l3_guard_blocks, 0)
+        # Stage 2 direct check also rejects 1-partner snapshot as S2_L3_NO_QUORUM
+        an, _sc, rsn = s2_xid.eval_l3_snapshot_only(0x100, pol._cur_l3_snap, min_quorum_partners=2)
+        self.assertEqual(an, 0)
+        self.assertEqual(rsn, "S2_L3_NO_QUORUM")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
