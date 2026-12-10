@@ -1,190 +1,197 @@
-# Especificação Matemática e Arquitetural — CAN-IPS `v2.0`
+# Especificação Matemática e Arquitetural — CAN-IPS `v2.0` (Revisada)
 
 **Branch:** `v2-research`  
 **Documentos relacionados:**
-* Roadmap geral e histórico de decisões: `docs/v2_roadmap.md`
-* Revisão bibliográfica formal pós-2021: `docs/revisao_bibliografica_can_ips.md`
+* Roadmap faseado e questão de pesquisa: `docs/v2_roadmap.md`
+* Revisão bibliográfica estruturada pós-2021: `docs/revisao_bibliografica_can_ips.md`
 
-Este documento consolida o desenho arquitetural, as equações exatas, as estruturas de dados em C, o protocolo de sincronização *lock-free* e o protocolo experimental sem vazamento para a implementação modular da extensão `v2.0` do IPS automotivo em barramento CAN 2.0A (`500 kbps`).
+Este documento consolida o desenho arquitetural, o modelo de ameaça, as equações exatas, as estruturas em C com sincronização consistente (*Seqlock*), as restrições físicas de interface de hardware e o protocolo experimental cronológico para a evolução faseada `v2.0` do IPS automotivo em barramento CAN 2.0A (`500 kbps`).
+
+> **Nota Metodológica sobre Estimativas de Desempenho:** Todos os valores sub-microssegundo/microssegundo e de residência em cache L1/L2 indicados abaixo constituem **hipóteses de projeto baseadas em contagem de operações e bytes**, devendo ser empiricamente aferidos na plataforma-alvo com temporizadores de resolução em nanossegundos (`CLOCK_MONOTONIC_RAW` / contadores de ciclos de hardware PMU), nunca presumidos a priori.
 
 ---
 
-## 1. Linha do Tempo Física Unificada (`500 kbps`, $T_{\text{bit}} = 2\,\mu\text{s}$)
+## 1. Modelo de Ameaça, Viabilidade Física e Linha do Tempo (`500 kbps`)
 
-Um quadro CAN 2.0A padrão com $\text{DLC}=8$ possui 108 bits nominais ($216\,\mu\text{s}$, sem *bit stuffing*):
-* **SOF + ID (11 bits) + RTR + IDE + r0 + DLC (4 bits):** `19 bits` ($38\,\mu\text{s}$).
-* **Primeiros 5 bytes de dados ($D_0 \dots D_4$):** `40 bits` ($80\,\mu\text{s}$).
-* **Restante do quadro ($D_5 \dots D_7$ + CRC + ACK + EOF):** `49 bits` ($98\,\mu\text{s}$); descontando os `6 bits` necessários para injetar o *Active Error Flag* antes do EOF, restam `43 bits` = **$86\,\mu\text{s}$** após o 5º byte (ou apenas `19 bits` = **$38\,\mu\text{s}$** após o 8º byte).
+### 1.1 Modelo de Ameaça e Escopo de Cada Camada
+Considera-se um adversário conectado ao barramento CAN (via OBD-II, telemática ou ECU comprometida) capaz de injetar quadros forjados:
+1. **Injeção com ID inédito ou payload fora de distribuição (*Fuzzing*, *Spoofing* bruto):** Alvo do filtro de ID e do detector estático `iForest_5F` (Nível 0).
+2. **Inundação e *Replay* acelerado (*DoS*, *Replay* com $\Delta t \ll \mu_{\Delta t}$):** Alvo da guarda de cadência $\Delta t_i$ na chegada do `CAN ID`.
+3. ***Replay* em cadência nominal ou desacelerada e *Masquerade*:** Um quadro legítimo antigo reproduzido exatamente no período esperado ($\Delta t \approx \mu_{\Delta t}$) **não** é detectável apenas pela guarda de cadência $\Delta t_i$. Sua detecção depende de inconsistência na evolução do payload (Níveis 1–2) ou de inconsistência *Cross-ID* com o estado atual dos demais subsistemas do veículo (Nível 3); caso o veículo esteja exatamente no mesmo regime estacionário do quadro regravado, o ataque pode permanecer indistinguível sem autenticação criptográfica.
+4. **Adulteração exclusiva do sufixo ($D_5, D_6, D_7$) preservando prefixo válido $(c_t, D_0 \dots D_4)$:** Informacionalmente indistinguível no instante do 5º byte; não pode ser prevenida no quadro atual com decisão em $N=5$, mas **deve** ser auditada pós-EOF para impedir evasão persistente via cache.
 
-A arquitetura `v2.0` explora **três fases causais** ao longo da recepção do quadro:
+### 1.2 Restrição Crítica da Interface Física de Hardware (Limitação do `MCP2515`)
+Um quadro CAN 2.0A padrão ($\text{DLC}=8$) possui 108 bits nominais ($216\,\mu\text{s}$ a `500 kbps`, $T_{\text{bit}} = 2\,\mu\text{s}$, sem *bit stuffing*):
+* **SOF + ID (11b) + Controle/DLC:** `19 bits` ($38\,\mu\text{s}$).
+* **Primeiros 5 bytes ($D_0 \dots D_4$):** `40 bits` ($80\,\mu\text{s}$).
+* **Sufixo ($D_5 \dots D_7$ + CRC + ACK + EOF):** `49 bits` ($98\,\mu\text{s}$); descontando os `6 bits` ($12\,\mu\text{s}$) do *Active Error Flag*, o teto teórico no fio após o 5º byte é `43 bits` = **$86\,\mu\text{s}$**, mas o **orçamento real disponível para software** é estritamente menor:
+  $$T_{\text{code\_budget}}(N=5) = 86\,\mu\text{s} - \big(T_{\text{rx\_decode}} + T_{\text{io/ipc}} + T_{\text{tx\_prop}} + T_{\text{os\_jitter}}\big)$$
+
+> **Bloqueador de Hardware Identificado (`MCP2515` SPI convencional):** Conforme especifica o *datasheet* do controlador Microchip `MCP2515` (citado no setup do artigo-base de 2021), o quadro recebido no *Message Assembly Buffer (MAB)* só é transferido para `RXB0`/`RXB1` e só gera interrupção SPI **após a validação completa do quadro (pós-EOF)** — além de não oferecer comando SPI nativo para injetar 6 bits dominantes arbitrários no meio de um quadro alheio.  
+> Portanto, uma realização física real (`v1.1`/`v2.0` em bancada) **não pode depender do fluxo SPI padrão do `MCP2515`**: exige **desserialização bit a bit direta do pino `CAN_RX` do transceptor (`MCP2551`/`TJA1050`)** (incluindo *bit unstuffing* em tempo real para entregar `CAN_ID` no bit 19 e `D0..D4` no byte 5) e **acionamento direto de `CAN_TX` por 6 tempos de bit ($12\,\mu\text{s}$)**, viável a baixo custo via: (i) máquina de estados PIO em `RP2040`/`RP2350`; (ii) timer/GPIO em MCU dedicado acoplado ao transceptor; ou (iii) pequena lógica programável (CPLD/FPGA). Enquanto avaliada em software, a `v2.0` modela explicitamente esse canal idealizado de *streaming* de bytes parciais.
+
+### 1.3 Linha do Tempo em Três Fases Causais
 
 ```
-SOF ──[19b: 38us]──▶ FIM DO CAN ID + DLC ──[40b: 80us]──▶ FIM DO 5º BYTE ──[43b: 86us até bloqueio]──▶ EOF ──▶ PÓS-EOF
-                         │                                      │                                              │
-                   FASE A (Pré-Byte 0)                   FASE B (Caminho Crítico)                       FASE C (Assíncrono)
-                   • Whitelist Bitmap (256 B)            • Cache 2 Particionada (5B + Δt)               • Worker_Stage2 (ID+8B)
-                   • Guarda de Cadência Δt_i             • S_static (iForest uint8)                     • Atualiza Cache2_ALLOW/BLOCK
-                   • Prefetch L1 de State[slot]          • S_temp (Nível 1 / 2 / 3)                     • Atualiza h_{i,t} / KV-Cache
-                   • Nível 3: Query q_t no KV-Cache      • Fusão Conformal (3 Zonas)                      SOMENTE pós-ALLOW!
+SOF ──[19b: 38us]──▶ FIM DO CAN ID + DLC ──[40b: 80us]──▶ FIM DO 5º BYTE ──[<= T_code_budget]──▶ EOF ──▶ PÓS-EOF (Assíncrono)
+                         │                                      │                                            │
+                   FASE A (Pré-Byte 0)                   FASE B (Caminho Crítico)                     FASE C (Pós-Quadro Completo)
+                   • Filtro ID (Provisionado/Aberto)     • Cache2 (Prefixo 5B + Δt)                   • Auditoria O(1) do Sufixo D5..D7!
+                   • Guarda de Cadência Δt_i             • S_static (iForest uint8)                   • Worker_Stage2 (Fila Limitada)
+                   • Prefetch State[slot] (Seqlock)      • S_temp (Nível 1 / 2 / 3)                   • Commit Monotônico por seq_id
+                   • Nível 3: Query q_t com idade τ      • Política de 3 Zonas Calibrada                (Anti-Poisoning + In-Order)
 ```
 
-### 1.1 Fase A — Chegada do `CAN ID` (`~80 µs` antes do 5º byte)
-1. **Whitelist de `CAN IDs` em Bitmap (`256 bytes` na cache L1, $\mathcal{O}(1)$):**
-   $$\text{valid}(c_t) = (\texttt{id\_whitelist}[c_t \gg 3] \gg (c_t \,\&\, 7)) \,\&\, 1$$
-   Para `CAN ID` padrão de 11 bits ($0 \dots 2047$), se $\text{valid}(c_t) = 0$ (ex.: IDs inexistentes em *Fuzzing* ou injeções diagnósticas `7xx` não autorizadas), dispara **`HARD_BLOCK` imediato** sem aguardar o payload.
-2. **Guarda Temporal de Cadência $\Delta t_i$ ($\mathcal{O}(1)$ em inteiros):**
-   Usando carimbo monotônico inteiro `uint64_t` em microssegundos:
+#### Fase A — Chegada do `CAN ID` (`~80 µs` antes do 5º byte)
+1. **Política de Identificadores em Dois Modos (Configurável vs. *Plug-and-Play*):**
+   Uma *whitelist* estrita viola a premissa *plug-and-play* caso o veículo ative em campo IDs legítimos raros (diagnóstico, opcionais, modos de falha) ausentes no treino. Por isso, definem-se dois modos explícitos usando o bitmap `id_seen[256]` (`256 bytes`):
+   * **Modo Provisionado (Rede Conhecida):** $\text{seen}(c_t) = 0 \implies$ `HARD_BLOCK` imediato.
+   * **Modo Aberto (*Plug-and-Play* sem DBC — padrão):** $\text{seen}(c_t) = 0 \implies$ **não** bloqueia cegamente na Fase A; marca o quadro como `SOFT_SUSPECT` e delega ao detector global (`iForest_5F` / `9F_Global`), evitando derrubar funções legítimas raras.
+2. **Guarda Temporal de Cadência $\Delta t_i$ ($\mathcal{O}(1)$):**
+   Com relógio monotônico inteiro (`ts_ns`), para `CAN ID` conhecido com último carimbo aprovado `last_valid_ns`:
    $$\Delta t_i = t_{\text{atual}} - t_{\text{último válido}}(i), \qquad R_{\Delta t}(i, t) = \max\!\left(0,\; \frac{\mu_{\Delta t, i} - \Delta t_i}{\sigma_{\Delta t, i} + \epsilon_{\Delta t}}\right)$$
-   Barra ataques *DoS* (ex.: `000` a 4 pacotes/ms) e *Replay* acelerado (ex.: `10×` mais rápido em `OpelAstra`/`RenaultClio`) antes mesmo do 1º byte de dados.
-3. **Pré-busca L1 e Pré-computação por Ramo (*Branch-wise Precomputation*):**
-   Mapeia $c_t \to \text{slot} = \texttt{id\_to\_slot}[c_t] \in [0, M_{\text{ids}}-1]$, carrega `State[slot]` na cache L1 e, quando o **Nível 3** está ativo, dispara o cálculo de $\hat{x}_t^{(5)}$ a partir do `KV-Cache` **em paralelo com a chegada dos bytes $D_0 \dots D_4$**.
-
-### 1.2 Fase B — Caminho Crítico no 5º Byte (`<= 86 µs`)
-
-#### Causalidade Física da Cache 2 Particionada
-Na `v1.0` (simulador de traços completos), a Cache 2 era indexada por `(CAN_ID, D0..D7)`. Em um barramento físico real, porém, no instante do 5º byte os bytes $D_5 \dots D_7$ ainda não trafegaram — e se o Estágio 1 injetar um *Active Error Flag* no 5º byte, $D_5 \dots D_7$ nem chegam a existir no fio.
-
-Na `v2.0`, essa causalidade fecha diretamente com a **Política de 3 Zonas**:
-* **`HARD_BLOCK`:** aborta imediatamente no 5º byte (*Active Error Flag*), sem depender dos 3 bytes finais.
-* **`SOFT_SUSPECT` (Zona Cinzenta):** no modo *Shadow-Verify* (ou política consciente de `TEC`), permite que o 1º quadro suspeito brando complete os 8 bytes $\to$ `Worker_Stage2` avalia os **8 bytes completos** pós-EOF $\to$ grava o veredito em **`Cache2_ALLOW`** ou **`Cache2_BLOCK`** (tabelas associativas estáticas limitadas de capacidade fixa, indexadas por `(CAN_ID, D0..D4)` com TTL *lazy* em `uint64_t` microssegundos + guarda de cadência $\Delta t_i$) para resposta $\mathcal{O}(1)$ no 5º byte nos quadros seguintes.
-* *(Nota de transparência:* alterações maliciosas que copiem exatamente `(CAN_ID, D0..D4)` e modifiquem apenas `D5..D7` permanecem informacionalmente indistinguíveis no 5º byte e só podem ser auditadas pós-EOF pelo Estágio 2.)*
-
-#### Fusão Desacoplada + Calibração Conformal em 3 Zonas
-Para evitar o **efeito de diluição de atributos** do `IsolationForest` (comprovado no *Speedometer* da `v1.0`: `99,12%` em `3F` $\to$ `90,88%` em `8F`), os sinais estático e temporal **não** são concatenados em um vetor gigante no `iForest_5F`. Em vez disso, cada detector produz um escore de não-conformidade $R_k(x)$ (maior = mais anômalo), convertido em **p-valor conformal** usando um bloco de calibração normal *held-out* $\mathcal{D}_{\text{cal}}$:
-
-$$p_k(x) = \frac{1 + \left|\left\{j \in \mathcal{D}_{\text{cal}} : R_k(x_j) \ge R_k(x)\right\}\right|}{|\mathcal{D}_{\text{cal}}| + 1}, \qquad p_{\min}(x) = \min\!\big(p_{\text{static}}(x),\; p_{\text{temp}}(x),\; p_{\Delta t}(x)\big)$$
-
-Na implementação em C em tempo real, não é necessário varrer $\mathcal{D}_{\text{cal}}$ por quadro: basta pré-computar offline os quantis exatos $\tau_{k,\text{soft}}$ e $\tau_{k,\text{hard}}$ correspondentes aos orçamentos de disrupção benigna $\alpha_{\text{hard}} < \alpha_{\text{soft}}$ (com correção de Bonferroni $\alpha / m$ se combinando $m$ testes), reduzindo a fusão a comparações $\mathcal{O}(1)$:
-
-| Condição de Decisão | Zona | Ação no 5º Byte | Efeito em Cache / Estado Temporal |
-| :--- | :--- | :--- | :--- |
-| $p_{\min}(x) > \alpha_{\text{soft}}$ | **`ALLOW`** | Passa sem interferência | Libera atualização pós-EOF de $h_{i,t}$ e `KV-Cache` |
-| $\alpha_{\text{hard}} < p_{\min}(x) \le \alpha_{\text{soft}}$ | **`SOFT_SUSPECT`** *(Zona Cinzenta)* | **Modo A:** `BLOCK` (`Error Flag`)<br>**Modo B (*Shadow-Verify* / *TEC-Aware*):** `ALLOW` no 1º alerta isolado | Registra em `Cache1`, despacha `Worker_Stage2`, **congela** atualização de $h_{i,t}$ até validação `ALLOW` |
-| $p_{\min}(x) \le \alpha_{\text{hard}}$ | **`HARD_BLOCK`** *(Anomalia Severa)* | **`BLOCK` síncrono imediato** (`Active Error Flag`) | Registra em `Cache1`/`Cache2_BLOCK`, **nunca** atualiza $h_{i,t}$ nem `KV-Cache` |
-
-### 1.3 Fase C — Pós-EOF Assíncrono e Blindagem Anti-Poisoning
-* **Regra de Ouro:** apenas quadros que receberam **`ALLOW` direto** ($p_{\min} > \alpha_{\text{soft}}$) ou **`ALLOW` validado pelo Estágio 2** atualizam `last_valid_ts`, estatísticas incrementais (Nível 1), previsão $\hat{x}_{i,t+1}^{(5)}$ (Nível 2) e o `KV-Cache` global (Nível 3).
-* Isso impede ataques lentos de **envenenamento do histórico (*History Poisoning*)** onde quadros anômalos aceitos empurrariam gradualmente a média móvel ou o contexto da atenção.
+   *(Nota: se houver quadro anterior do mesmo ID pendente no Estágio 2, `dt_pending_gap` sinaliza que $\Delta t_i$ refere-se a $\ge 2$ períodos, evitando penalização espúria).*
 
 ---
 
-## 2. Especificação Matemática da Escada de Ablação (Níveis 0 $\to$ 3)
+## 2. Correção de Segurança da `Cache 2`, Exposição em *Shadow-Verify* e Ordenação Assíncrona
 
-### Nível 0 — `iForest_5F` Quantizado em Inteiros (*Baseline* Otimizado)
-No motor atual (`poc_ips/fast_iforest.c`), cada nó compara `(double)x[feat] <= thresh` e o final avalia `exp2(-depth_sum / (T * c_max)) - offset`. Como cada byte de payload é um inteiro $x_b \in \{0, \dots, 255\}$ (`uint8_t`) normalizado por $x_b / 255$:
-$$x_b / 255 \le p \iff x_b \le \lfloor 255 \cdot p \rfloor \quad (\text{comparação pura de }\texttt{uint8\_t})$$
-* Profundidades de folha $d_\ell \in [0, 30]$ são quantizadas em *fixed-point* `uint16_t`: $d_\ell^{\text{q}} = \text{round}(256 \cdot d_\ell)$.
-* Como $s(x) = -2^{-\text{depth\_sum}/(T \cdot c_{\max})}$ é estritamente crescente em `depth_sum`, **elimina-se `double` e `exp2()` do caminho crítico**: o escore de não-conformidade é $R_{\text{static}}(x) = -\sum_{t=1}^{T} d_{\ell(t)}^{\text{q}}$ em `int32_t`.
+### 2.1 Semântica Corrigida de `Cache2_ALLOW` e `Cache2_BLOCK` (Prevenção de *Suffix Bypass*)
+Indexar `Cache2_ALLOW` apenas pelo prefixo $P = (c_t, D_0 \dots D_4)$ sem auditar o sufixo $S = (D_5, D_6, D_7)$ permitiria a um atacante reutilizar um prefixo recém-aprovado para injetar sufixos maliciosos sem passar pelo Estágio 2 — e indexar `Cache2_BLOCK` por prefixo diante de anomalia restrita ao sufixo bloquearia quadros legítimos com mesmo prefixo.
+
+A `v2.0` impõe **duas invariantes de correção**:
+1. **`Cache2_ALLOW` com Sufixo Vinculado e Auditoria Obrigatória Pós-EOF:**
+   * Cada entrada `Cache2_ALLOW` armazena o prefixo $P = (c_t, D_0 \dots D_4)$ **e** o sufixo completo validado $S_{\text{aprov}} = (D_5, D_6, D_7)$ (além de `expires_ns` e `uses_left`).
+   * **No 5º byte:** se $P$ acerta `Cache2_ALLOW` **e** a guarda $\Delta t_i$ é satisfeita, suprime-se o *Error Flag* do Estágio 1 (resgatando a ECU legítima de `TEC += 8`), marcando o quadro com a flag `VERIFY_SUFFIX_AT_EOF`.
+   * **No fim do quadro (Fase C, $\mathcal{O}(1)$):** o Coordenador compara o sufixo efetivamente recebido $S_{\text{rx}}$ com $S_{\text{aprov}}$. Se $S_{\text{rx}} \ne S_{\text{aprov}}$, a entrada `Cache2_ALLOW` é **imediatamente revogada** e o quadro completo é despachado com prioridade ao `Worker_Stage2`. Assim, o atacante nunca obtém *bypass* livre para alterar $D_5 \dots D_7$.
+2. **Escopo Estrito de `Cache2_BLOCK` (Proteção de Prefixos Legítimos):**
+   * Uma entrada em `Cache2_BLOCK` indexada pelo prefixo $P = (c_t, D_0 \dots D_4)$ **só pode ser inserida se o próprio prefixo $P$ violou o Estágio 1 ($S_{\text{static}}$ ou $S_{\text{temp}}$) E foi confirmado como `BLOCK` pelo Estágio 2**.
+   * Caso um quadro tenha prefixo $P$ normal e anomalia detectada exclusivamente no sufixo $S_{\text{rx}}$ durante auditoria pós-EOF, o sistema **não** insere $P$ em `Cache2_BLOCK` (evitando bloquear quadros legítimos que compartilham $P$), registrando alerta de adulteração de sufixo e revogando qualquer `Cache2_ALLOW` associada a $P$.
+
+### 2.2 Política de Três Zonas e Distinção entre Prevenção Imediata vs. *First-Frame Exposure*
+Na zona intermediária `SOFT_SUSPECT`, distinguem-se explicitamente dois modos operacionais:
+* **Modo A (*Strict Pre-EOF Prevention* — Tolerância Zero):** Injeta *Active Error Flag* já no 1º quadro suspeito e despacha o Estágio 2 (nos cenários onde o quadro completo anterior ou retransmissão permite avaliação, ou para IDs críticos de comando/atuadores onde **nenhum** quadro suspeito pode alcançar as ECUs).
+* **Modo B (*Shadow-Verify* / *TEC-Aware* — Orientado à Disponibilidade):** Permite que o **1º quadro isolado** em `SOFT_SUSPECT` conclua a transmissão sem `TEC += 8`, avaliando os 8 bytes completos no Estágio 2 para bloquear rajadas subsequentes caso malicioso.
+  * **Transparência no Modelo de Segurança:** O Modo B **não previne o 1º quadro** de um ataque inédito situado na zona cinzenta (as demais ECUs o recebem antes do veredito assíncrono); ele atua como **detecção no 1º quadro + prevenção a partir do 2º quadro**. Por isso, a avaliação separa obrigatoriamente: (i) *Taxa de Prevenção Imediata Pré-EOF*, (ii) *Taxa de Prevenção de Rajada Subsequente* e (iii) *Contagem de Exposição de Primeiro Quadro (`First-Frame Exposure — FFE`)*.
+
+### 2.3 Ordenação Monotônica das Atualizações Assíncronas e Fila Limitada (*Backpressure*)
+Para impedir corrupção temporal quando o quadro $t+1$ chega antes de o Estágio 2 concluir a análise do quadro $t$:
+1. **Número de Sequência Global Monotônico (`uint64_t frame_seq`):** Atribuído na chegada de cada quadro no barramento (`1, 2, 3, ...`).
+2. **Regra de *Commit* Monotônico (`seq > last_committed_seq`):**
+   * Tanto `CanIdTemporalState` (por ID) quanto `GlobalKVCache` (global) armazenam `last_committed_seq`.
+   * Se o Estágio 2 aprovar tardiamente um quadro `seq_1` **após** um quadro mais recente `seq_2 > seq_1` já ter atualizado o estado, o veredito tardio de `seq_1` **atualiza apenas `Cache2_ALLOW`**, sendo **descartado para mutação de estado temporal** (nunca retrocedendo `last_valid_ns`, `last_payload`, `EMA`, janela `AR` ou ordem de *tokens*!).
+3. **Fila Limitada do Estágio 2 com *Fail-Closed* sob Saturação:**
+   * A fila de entrada do `Worker_Stage2` possui capacidade estática fixa $Q_{\max}$ (ex.: `64` ou `128` *slots*, já deduplicados por `Cache 1` em estado `PENDING`).
+   * Se um atacante inundar a zona cinzenta para encher a fila (`queue_count == Q_{\max}`), o Coordenador **nunca bloqueia à espera de vaga nem degrada para `ALLOW`**: todo novo `SOFT_SUSPECT` sob fila cheia reverte deterministicamente para **`BLOCK` imediato (*Fail-Closed*)**, registrando `stage2_queue_drops`.
+
+---
+
+## 3. Calibração de Risco em Séries Temporais Não Permutáveis
+
+Em séries temporais automotivas, as mensagens exibem forte autocorrelação e mudanças de regime operacional (marcha lenta, aceleração urbana, rodovia), **violando a hipótese de permutabilidade (*exchangeability*)** exigida pelas garantias teóricas *distribution-free* do *Split Conformal* clássico.
+
+Portanto, a `v2.0` adota a seguinte formulação rigorosa:
+1. **Definição Operacional Precisa de $\alpha$:** Define-se $\alpha$ como a **taxa-alvo de disrupção benigna por quadro legítimo** ($\mathbb{P}(\text{bloqueio} \mid \text{quadro normal})$), monitorada tanto **globalmente** quanto **estratificada por `CAN ID`** (evitando que uma taxa global baixa esconda bloqueio severo de um único ID crítico).
+2. **Quantis Empíricos Cronológicos vs. *Adaptive Conformal Inference (ACI)*:**
+   * *Calibração Estática:* No bloco cronológico reservado $\mathcal{D}_{\text{cal}}$, extraem-se os quantis empíricos de não-conformidade para $m$ escores ortogonais ($S_{\text{static}}, S_{\text{temp}}, R_{\Delta t}$) aplicando correção conservadora de Bonferroni ($\alpha_{\text{hard}} / m$ e $\alpha_{\text{soft}} / m$). Isso fornece um **ponto de operação calibrado empiricamente**, sem reivindicar garantia teórica livre de distribuição sob mudança de regime (*distribution shift*).
+   * *Variante Adaptativa (ACI — Gibbs & Candès):* Avalia-se opcionalmente a atualização online da taxa efetiva $\alpha_{t+1} = \text{clamp}(\alpha_t + \gamma(\alpha_{\text{alvo}} - \mathbb{I}[\text{alerta\_benigno}_t]))$ (alimentada apenas por falsos positivos confirmados pelo Estágio 2) para medir se a adaptação restaura o orçamento $\alpha_{\text{alvo}}$ sob mudança de regime de condução.
+
+---
+
+## 4. Especificação Revisada da Escada de Ablação (Níveis 0 $\to$ 3)
+
+### Nível 0 — `iForest_5F` Quantizado em Inteiros (*Aproximação Controlada*)
+* **Comparações de atributo exatas em `uint8_t`:** Para bytes discretos $x_b \in \{0,\dots,255\}$, $x_b / 255 \le p \iff x_b \le \lfloor 255 \cdot p \rfloor$ preserva **exatamente** o caminho de decisão nas árvores.
+* **Quantização de profundidade das folhas (aproximação):** Nas folhas do `IsolationForest`, a profundidade efetiva soma o nível da folha ao termo harmônico fracionário $c(n_{\text{leaf}})$ (`average_path_length`). Portanto, quantizar $d_\ell^{\text{q}} = \text{round}(256 \cdot d_\ell)$ em `uint16_t` (Q8.8) e eliminar `exp2()` por monotonicidade ($R_{\text{static}} = -\sum_t d_{\ell(t)}^{\text{q}}$) é uma **aproximação numérica controlada**, não uma identidade algébrica exata.
+* **Requisito de Verificação em Duas Partes:** A suíte de testes da `v2.0` deve comprovar separadamente: (1) paridade exata de caminho de ramos nas comparações `uint8_t`; e (2) erro máximo de quantização e taxa de inversão decisória (*flip rate*) frente ao modelo `float64`, especialmente em amostras mineradas próximas à fronteira ($|\text{score} - \text{offset}| \to 0$).
 
 ### Nível 1 — Estatísticas Incrementais Multi-Escala por `CAN ID` ($\mathcal{O}(1)$)
-Para cada `CAN ID` conhecido (`slot` $\in [0, M_{\text{ids}}-1]$) e cada byte $b \in \{0..4\}$:
-* **Derivada rápida (1 passo):** $|x_{t,b} - x_{i,t-1}^{(b)}|$ (detecta saltos abruptos *in-range*, ex.: RPM `2100 -> 5500`);
-* **EMA lenta (deriva sustentada):**
-  $$\mu_{i,t}^{(b)} = (1 - \lambda)\,\mu_{i,t-1}^{(b)} + \lambda\,x_{i,t}^{(b)}, \qquad \lambda \in \left\{\frac{1}{16}, \frac{1}{32}\right\}$$
-  *(Implementável em C com puro bit-shift `>> 4` ou `>> 5` em representação fixed-point `uint16_t`.)*
-* **Escalas calibradas offline (sobre Bloco 2 normal, usando MAD/desvio robusto):** $\sigma_{\Delta, i, b}$ e $\sigma_{\text{ema}, i, b}$, com piso de estabilidade $\epsilon = 0{,}5$ (prevenindo divisão por zero em bytes constantes, ao contrário de Liu *et al.*, 2025, e amortecendo automaticamente bytes de contador/CRC cujo $\sigma$ é alto).
-* **Escore de não-conformidade Nível 1 (`< 0,2 µs` no 5º byte):**
-  $$R_{\text{L1}}(i, t) = \max_{b \in \{0..4\}} \left(\frac{|x_{t,b} - x_{i,t-1}^{(b)}|}{\sigma_{\Delta, i, b} + \epsilon}\right) + \beta \cdot \frac{1}{5}\sum_{b=0}^{4} \frac{|x_{t,b} - \mu_{i,t-1}^{(b)}|}{\sigma_{\text{ema}, i, b} + \epsilon}$$
-  *(O operador $\max$ na derivada impede que a anomalia em um único byte seja diluída pelos outros 4 bytes estáticos.)*
-* **Pegada de memória:** ~`56 bytes` por `CAN ID` ($\times 85 \text{ IDs} \approx \mathbf{4{,}7\text{ KB}}$, 100% residente em L1).
+Para cada `CAN ID` conhecido (`slot` $\in [0, M_{\text{ids}}-1]$) e byte $b \in \{0..4\}$:
+$$\mu_{i,t}^{(b)} = (1 - \lambda)\,\mu_{i,t-1}^{(b)} + \lambda\,x_{i,t}^{(b)}, \qquad \lambda \in \left\{\frac{1}{16}, \frac{1}{32}\right\}$$
+$$R_{\text{L1}}(i, t) = \max_{b \in \{0..4\}} \left(\frac{|x_{t,b} - x_{i,t-1}^{(b)}|}{\sigma_{\Delta, i, b} + \epsilon}\right) + \beta \cdot \frac{1}{5}\sum_{b=0}^{4} \frac{|x_{t,b} - \mu_{i,t-1}^{(b)}|}{\sigma_{\text{ema}, i, b} + \epsilon}, \qquad \epsilon = 0{,}5$$
+* **Pegada de memória:** ~`64 bytes`/ID $\times 85 \approx 5{,}4\text{ KB}$.
+* **Ressalva Científica (Multimodalidade):** Sinais CAN frequentemente exibem múltiplos modos normais de operação (repouso, aceleração forte, troca de marcha). Uma única EMA e escala $\sigma$ por ID podem sofrer picos em transições legítimas abruptas — motivando tanto a proteção da Política de 3 Zonas quanto a comparação experimental contra os Níveis 2 e 3.
 
-### Nível 2 — Preditor Causal Pré-Computado entre Frames (AR / MLP por ID)
-Avalia se um preditor paramétrico treinado sobre o histórico completo de 8 bytes traz ganho mensurável sobre o Nível 1:
-* **Variante 2a — Regressão Linear Autorregressiva AR($k$) por `CAN ID` ($k = 4$):**
+### Nível 2 — Preditor Causal Pré-Computado entre Frames (AR / MLP)
+* **Variante 2a — AR($k=4$) Linear por `CAN ID` (*Ridge Regression*):**
   $$\hat{x}_{i,t}^{(5)} = \mathbf{b}_i + \sum_{m=1}^{4} \mathbf{W}_{i,m}\,x_{i,t-m}^{(8)} + \mathbf{w}_{\Delta t, i}\,\log(1 + \Delta t_{i,t-1})$$
-  * Entrada: `33` escalares (`4 × 8` bytes + $\log(1+\Delta t)$) $\to$ `5` saídas (`165` pesos + `5` vieses por ID).
-  * Treinamento convexo em solução fechada (*Ridge Regression*): $\Theta_i = (X_i^\top X_i + \gamma I)^{-1} X_i^\top Y_i$, usando apenas tráfego normal.
-* **Variante 2b — MLP Causal Compacta (`33 -> 16 (ReLU) -> 5`):** ~`629` parâmetros, treinada via *Huber Loss* apenas em tráfego normal para capturar dinâmicas não lineares.
-* **Execução desacoplada:**
-  * *Entre frames (pós-`ALLOW`):* a *thread* temporal pré-computa e grava $\hat{x}_{i,t}^{(5)}$ em `pred_next[slot]`.
-  * *No 5º byte (`< 0,2 µs`):* calcula apenas o resíduo normalizado:
-    $$R_{\text{L2}}(i, t) = \max_{b \in \{0..4\}} \frac{|x_{t,b} - \hat{x}_{i,t,b}|}{\sigma_{\text{res}, i, b} + \epsilon}$$
+  * `170` parâmetros por ID (`165` pesos + `5` vieses): para `85` IDs, consome **`~57,8 KB` em `float32`** (ou **`~28,9 KB` em `int16`**) — situando-se na **cache L2** (e não integralmente em L1 de 32 KB).
+* **Variante 2b — MLP Causal (`33 -> 16 (ReLU) -> 5`):**
+  * *Por ID:* `629` parâmetros $\times 85$ IDs $\approx$ **`213,9 KB` em `float32`** (**`~107 KB` em `int16`**, residente em **L2**).
+  * *Compartilhada com Embedding de ID (`[Emb(c_i) || janela] -> 24 -> 5`):* `< 12 KB` totais (alternativa compacta caso se deseje residência em L1).
+* **Escore no 5º byte:** $R_{\text{L2}}(i, t) = \max_{b \in \{0..4\}} |x_{t,b} - \hat{x}_{i,t,b}| / (\sigma_{\text{res}, i, b} + \epsilon)$, usando $\hat{x}_{i,t}^{(5)}$ pré-computado pós-`ALLOW` do quadro anterior.
 
-### Nível 3 — *ID-Triggered KV-Cached Cross-ID Micro-Attention*
-Projetado especificamente para capturar **correlações físicas entre múltiplos `CAN IDs` sem arquivo DBC** (ex.: consistência conjunta entre RPM, velocidade, marcha e acelerador) respeitando `< 86 µs` em C puro.
+### Nível 3 — *ID-Triggered KV-Cached Cross-ID Micro-Attention* (Hipótese Experimental Independente)
+Para corrigir as duas limitações estruturais da atenção ingênua em janela fixa — **(i) invariância à permutação temporal** e **(ii) expulsão de IDs lentos relevantes por IDs de alta frequência em um FIFO curto de 16 mensagens** — a formulação do Nível 3 incorpora dois mecanismos explícitos:
 
-#### A. Atualização Assíncrona do `KV-Cache` Global (Fase C, pós-`ALLOW`)
-Mantemos um *ring buffer* global estático dos últimos quadros aprovados de **quaisquer** `CAN IDs` no barramento (janela efetiva $L = 16$, capacidade física do buffer $2L = 32$ para leitura *lock-free* sem sobreposição).
-
-Para cada quadro completo aprovado $u = (c_u, x_u^{(8)}, \Delta t_u)$, a *thread* assíncrona monta o token $h_u \in \mathbb{R}^{18}$:
-$$h_u = \left[\text{Emb}_{\text{ID}}(c_u) \in \mathbb{R}^{8},\;\; \frac{x_u^{(8)}}{255} \in \mathbb{R}^{8},\;\; \log(1+\Delta t_{\text{global}, u}),\;\; \log(1+\Delta t_{\text{id}, u})\right]$$
-e projeta Key e Value ($d = 16$, $H = 2$ cabeças de dimensão $d_h = 8$):
-$$k_u = W_K h_u \in \mathbb{R}^{16}, \qquad v_u = W_V h_u \in \mathbb{R}^{16}$$
-gravando `(k_u, v_u)` no próximo slot do *ring buffer* e atualizando atomicamente `head_idx` (`__atomic_store_n(&kv.head, next, __ATOMIC_RELEASE)`).
-
-#### B. Inferência Antecipada na Chegada do `CAN ID` (Fase A, em paralelo com `D0..D4`)
-Assim que os 11 bits do `CAN ID` ($c_t$) chegam (~`80 µs` antes do 5º byte), a Query é computada **sem depender do payload atual** (evitando vazamento de identidade e permitindo rodar durante a recepção dos 5 bytes!):
-$$q_t = W_Q \left[\text{Emb}_{\text{ID}}(c_t),\;\; \log(1+\Delta t_{\text{global}, t}),\;\; \log(1+\Delta t_{\text{id}, t})\right] \in \mathbb{R}^{16}$$
-O leitor lê `head_idx` (`__ATOMIC_ACQUIRE`) e aplica *Cross-Attention* sobre os $L = 16$ pares `(k_u, v_u)` mais recentes do *ring buffer*:
-$$\alpha_{t,u}^{(h)} = \text{softmax}_u\!\left(\frac{\langle q_t^{(h)}, k_u^{(h)} \rangle}{\sqrt{8}}\right), \qquad o_t^{(h)} = \sum_{u=1}^{16} \alpha_{t,u}^{(h)}\,v_u^{(h)}, \qquad h \in \{1, 2\}$$
-$$\hat{x}_t^{(5)} = W_{\text{out}}\cdot \text{ReLU}\!\left(W_1 \big[o_t^{(1)} \,\|\, o_t^{(2)} \,\|\, q_t\big] + b_1\right) + b_{\text{out}} \in \mathbb{R}^{5}$$
-
-* **Variante Heteroscedástica (opcional recomendada para *Rolling Counters* / CRC):** a cabeça final prevê tanto a média $\hat{x}_t^{(5)}$ quanto a log-variância $\log \hat{\sigma}_t^2 \in \mathbb{R}^5$, treinada com *Gaussian Negative Log-Likelihood*:
-  $$\mathcal{L}_{\text{NLL}} = \frac{1}{5}\sum_{b=0}^{4}\left(\frac{(x_{t,b} - \hat{x}_{t,b})^2}{2\hat{\sigma}_{t,b}^2} + \frac{1}{2}\log \hat{\sigma}_{t,b}^2\right)$$
-  Assim, a rede aprende automaticamente a atribuir $\hat{\sigma}_{t,b}$ alto a bytes de contador/CRC imprevisíveis e $\hat{\sigma}_{t,b}$ baixo a bytes físicos correlacionados!
-* **No 5º byte (`< 0,2 µs`):** $\hat{x}_t^{(5)}$ já está pronto na cache L1; calcula-se apenas o resíduo $R_{\text{L3}}(c_t, t) = \max_{b\in\{0..4\}} |x_{t,b} - \hat{x}_{t,b}| / (\hat{\sigma}_{t,b} + \epsilon)$.
-
-#### C. Orçamento Exato de Computação e Memória do Nível 3
-
-| Componente (com $L=16, d=16, H=2, d_h=8$) | Operações (MACs) | Memória (`float32` / `int16`) |
-| :--- | :---: | :---: |
-| Projeção Query $q_t$ ($10 \to 16$) | `160` | `0,6 KB` / `0,3 KB` |
-| Produto $q_t K^\top$ ($2 \times 16 \times 8$) | `256` | *(usa KV-Cache)* |
-| `softmax` ($2 \times 16$) | `32 exp` | — |
-| Combinação $\alpha V$ ($2 \times 16 \times 8$) | `256` | *(usa KV-Cache)* |
-| Cabeça MLP ($32 \to 16 \to 5$ ou $10$) | `592`–`672` | `2,4 KB` / `1,2 KB` |
-| Embeddings `Emb_ID` ($128 \times 8$) + $W_K, W_V$ ($18 \times 16 \times 2$) | *(assíncrono)* | `6,4 KB` / `3,2 KB` |
-| **`KV-Cache` estático ($32 \times 16 \times 2$)** | *(assíncrono)* | **`4,0 KB` / `2,0 KB`** |
-| **Total no caminho crítico (Fase A)** | **~`1.264`–`1.344` MACs** | **~`13,4 KB` / `6,7 KB` totais (100% em L1)** |
-
-Em C compilado (`-O3`), ~1.300 MACs levam **`~1–4 µs`** em uma Raspberry Pi 4 (e ainda executam durante os `80 µs` de recepção dos 5 primeiros bytes, com **custo líquido ~0 µs** após o 5º byte!).
+1. **Tabela `KV-Cache` Indexada por Último Estado de Cada `CAN ID` (*Per-ID Latest-State Table*, $M_{\text{ctx}}$ slots) vs. FIFO:**
+   * Em vez de um anel FIFO global de 16 quadros brutos (onde 2–3 IDs rápidos a cada `2 ms` expulsariam o último estado de velocidade ou marcha enviado há `20–50 ms`), a estrutura primária mantém **1 slot `(K_m, V_m, ts_ns_m)` para o último quadro aprovado de cada `CAN ID` ativo** (até $M_{\text{ctx}} \in \{32, 64, 85\}$ identificadores distintos; ex.: $64 \times 16 \times 2 \times 4\text{ B} = \mathbf{8\text{ KB}}$ em `float32`).
+   * Assim, todos os subsistemas ativos do veículo permanecem visíveis no contexto *Cross-ID* independentemente da diferença de frequência entre mensagens! *(O anel FIFO puro de $L=16$ pode ser comparado como ablação).*
+2. **Codificação Contínua de Idade Relativa nos Logits de Atenção (*Time-Decay Attention Bias*):**
+   * Cada slot $m$ armazena o timestamp exato `ts_ns[m]` em que aquele estado foi observado, mantendo $k_m = W_K h_m$ e $v_m = W_V h_m$ 100% pré-computados pós-`ALLOW`.
+   * Na chegada do `CAN ID` atual ($c_t$) no instante $t_{\text{now}}$ (Fase A), calcula-se a idade relativa $\Delta \tau_{t,m} = \max(0, t_{\text{now}} - \text{ts\_ns}[m])$ e injeta-se um viés temporal aprendível por cabeça ($\gamma_h > 0$, estilo *ALiBi* contínuo):
+     $$e_{t,m}^{(h)} = \frac{\langle q_t^{(h)}, k_m^{(h)} \rangle}{\sqrt{d_h}} - \gamma_h \log\!\left(1 + \frac{\Delta \tau_{t,m}}{\tau_0}\right), \qquad \alpha_{t,m}^{(h)} = \text{softmax}_m\!\big(e_{t,m}^{(h)}\big)$$
+   * Isso quebra a invariância à permutação com custo adicional de apenas $M_{\text{ctx}}$ subtrações escalares, informando à rede se o último quadro de `Velocidade` ocorreu há `2 ms` ou há `500 ms`!
+   * **Custo computacional estimado (Fase A, $M_{\text{ctx}} = 32, d = 16, H = 2$):** `~1.800` MACs (hipótese de execução na faixa de poucos microssegundos em C `-O3`, paralelizada com os `80 µs` de chegada de `D0..D4`).
 
 ---
 
-## 3. Estruturas de Dados C Propostas (Sem Alocação Dinâmica no *Hot Path*)
+## 5. Sincronização Concorrente Consistente (*Seqlock*) e Estruturas C
+
+Um simples `atomic_store/load` sobre um índice `head` **não** impede leituras rasgadas (*torn reads*) se a *thread* assíncrona sobrescrever `pred_next`, `ema_q8` ou um slot `(K, V)` enquanto a *thread* crítica do Estágio 1 estiver lendo o mesmo slot.
+
+Para garantir **snapshots atômicos consistentes sem *mutex* bloqueante**, cada slot mutável utiliza um **`Seqlock` (`seq_ver` par/ímpar)**:
+* **Escritor (Fase C assíncrona):** incrementa `seq_ver` para **ímpar** (`RELEASE`), escreve os dados do slot, e incrementa `seq_ver` para **par** (`RELEASE`).
+* **Leitor (Fase A/B crítica):** lê `v1 = seq_ver` (`ACQUIRE`); se `v1` for ímpar (escrita em andamento) ou se após copiar os bytes `v2 = seq_ver` divergir de `v1`, tenta no máximo 2 releituras rápidas (nanossegundos) e, se ainda em contenção, aplica *fallback wait-free* seguro (ignora apenas aquele slot em atualização ou usa o detector estático `iForest_5F`, **nunca** travando o caminho crítico).
 
 ```c
-// Cache 2 particionada 4-Way Set-Associative com expiração lazy por inteiro (uint64_t us)
+// Slot da Cache 2 Particionada (4-Way Set-Associative) com Sufixo Vinculado
 typedef struct {
-    uint64_t key_prefix;   // (can_id << 40) | (D0..D4 packed)
-    uint64_t expires_us;   // tick monotônico inteiro (zero float, zero sweep linear)
-    uint16_t uses_left;    // cota opcional de revalidação periódica
-    uint8_t  ref_bit;      // bit Clock / Second-Chance ou contador LFU
-    uint8_t  valid;        // 0 = vazio, 1 = ocupado
+    uint64_t key_prefix;      // (can_id << 40) | (D0..D4 packed)
+    uint64_t expires_ns;      // expiração lazy monotônica em ns
+    uint64_t committed_seq;   // número sequencial do quadro validado
+    uint32_t suffix_u24;      // (D5 << 16) | (D6 << 8) | D7 para auditoria pós-EOF!
+    uint16_t uses_left;       // cota opcional de revalidação
+    uint8_t  ref_bit;         // Clock / LFU
+    uint8_t  valid;
 } Cache2Slot;
 
-// Estado temporal por CAN ID (Nível 1 + Nível 2)
+// Estado Temporal por CAN ID protegido por Seqlock + Ordenação Monotônica
 typedef struct {
-    uint64_t last_valid_us;
-    uint32_t dt_mean_us;
-    uint32_t dt_std_us;
+    uint32_t seq_ver;            // Seqlock: par = estável, ímpar = escrita em curso
+    uint64_t last_committed_seq; // rejeita updates assíncronos fora de ordem!
+    uint64_t last_valid_ns;
+    uint32_t dt_mean_ns;
+    uint32_t dt_std_ns;
     uint8_t  last_payload[8];
-    uint16_t ema_q8[5];       // EMA em fixed-point Q8.8 (bit-shift)
-    float    pred_next[5];    // pré-computado entre frames (Nível 2)
-    uint16_t warmup_count;    // evita falsos alarmes no cold-start / pós-Bus-Off
+    uint16_t ema_q8[5];
+    float    pred_next[5];       // Nível 2
+    uint16_t warmup_count;
+    uint8_t  has_pending_s2;     // sinaliza gap pendente no Estágio 2
 } CanIdTemporalState;
 
-// KV-Cache global lock-free (Nível 3)
+// Tabela KV-Cache Cross-ID por Último Estado de cada ID (Nível 3, M_ctx <= 64)
 typedef struct {
-    float K[32][16];          // 2*L = 32 slots em ring buffer estático
-    float V[32][16];
-    uint32_t head;            // atualizado via __atomic_store_n (RELEASE)
-    uint32_t count;           // número de frames válidos inseridos (warm-up até L=16)
-} GlobalKVCache;
+    uint32_t seq_ver[64];        // Seqlock individual por slot de CAN ID
+    uint64_t frame_seq[64];      // garante commit monotônico por slot
+    uint64_t ts_ns[64];          // timestamp exato para cálculo de idade relativa Δτ
+    float    K[64][16];
+    float    V[64][16];
+    uint32_t active_mask_lo;     // bitmap de slots já inicializados (warm-up)
+    uint32_t active_mask_hi;
+} PerIdKVCache;
 ```
 
 ---
 
-## 4. Protocolo Experimental e Proteções Metodológicas (`Eixo 3`)
+## 6. Protocolo Experimental, Instrumentação e Limites do Simulador (`Eixo 3`)
 
-1. **Particionamento estritamente cronológico em 3 blocos (sem `rng.shuffle`):**
-   * **Bloco 1 (75% iniciais do tráfego normal de treino):** ajusta `iForest` inteiro, parâmetros Nível 1, pesos AR/MLP Nível 2 e Micro-Atenção Nível 3;
-   * **Bloco 2 (25% finais do tráfego normal de treino — *held-out*):** calibra $\sigma_{\text{res}}$ e os quantis conformais ($\alpha_{\text{soft}}, \alpha_{\text{hard}}$) sem viés de *overfitting*;
-   * **Bloco 3 (teste cronológico cego):** executa os cenários de ataque no simulador CAN 2.0A com `Dual-Cache` particionada e `TEC`/`Bus-Off`.
-2. **Proteção de *Cold-Start* e pós-*Bus-Off* / *Suspension*:**
-   * Enquanto `kv.count < 16` ou `state.warmup_count < k_warm` (ex.: `4`), o módulo temporal fica inibido (não bloqueia por resíduo), mantendo Whitelist + `iForest_5F` cobrindo o barramento até a janela normal recompor.
-3. **Bateria de Cenários de Avaliação:**
-   * **Regressão nos ataques clássicos:** `Car-Hacking` (`Fuzzing`, `Drive Gear`, `RPM Gauge`) + `Prototype Speedometer` (garantindo que os Níveis 1–3 não degradam a `v1.0`);
-   * **Ataques temporais reais (já no disco):** `datasets/DoS_dataset.csv`, `datasets/data/OpelAstra/` (`replay.log`, `dosattack.log`) e `datasets/data/RenaultClio/` (`replay.log`, `dosattack.log`);
-   * **Ataques furtivos sintéticos controlados:** (i) salto abrupto *in-range* (ex.: $D_2 \in [0, 28]$ em `0x05A0` ou RPM válido incompatível com $t-1$); (ii) deriva gradual (*ramp*); (iii) **quebra de correlação *Cross-ID*** (forjar RPM alto enquanto velocidade/marcha indicam veículo parado — teste decisivo entre Nível 1/2 e Nível 3!);
-   * **Métricas obrigatórias:** Recall por tipo de ataque, Precisão/F1 sob proporção real, taxa de disrupção benigna vs. orçamento $\alpha$, eventos de `Bus-Off`, quadros legítimos perdidos, pegada de memória (KB) e latência em C (`P50`/`P95`/`P99`/`Max`).
+1. **Particionamento Cronológico Estrito em 3 Blocos (Sem `rng.shuffle`):**
+   * **Bloco 1 (Treino Normal — 75% iniciais):** ajuste de `iForest`, parâmetros N1, Ridge AR/MLP N2 e Micro-Atenção N3;
+   * **Bloco 2 (Calibração Cronológica *Held-Out* — 25% finais do normal):** ajuste de escalas $\sigma$ e quantis empíricos ($\alpha_{\text{soft}}, \alpha_{\text{hard}}$ com Bonferroni);
+   * **Bloco 3 (Teste Cego Contínuo):** avaliação de segurança, disrupção e latência.
+2. **Distinção Explícita entre `CAN ID` e ECU Física no Simulador CAN 2.0A:**
+   * O confinamento de erros ISO 11898 (`TEC += 8`, *Error Passive* $>127$, *Bus-Off* $\ge 256$, recuperação após $128 \times 11$ bits recessivos) pertence fisicamente ao **controlador/ECU**, não ao `CAN ID`. Como traços públicos não fornecem mapeamento DBC ECU$\leftrightarrow$IDs, o rastreamento por `CAN ID` é reportado explicitamente como **abstração *proxy* experimental**, complementada por **análise de sensibilidade com agrupamento sintético de múltiplos IDs por ECU** (verificando se o compartilhamento de `TEC` altera as conclusões).
+3. **Instrumentação de Tempo e Métricas Separadas de Prevenção vs. Exposição:**
+   * Medição de latência em C com resolução de **nanossegundos** (`CLOCK_MONOTONIC_RAW`), reportando `P50`, `P95`, `P99`, `P99.9` e `Máximo`, além de ocupação real de memória em KB (código + parâmetros + caches).
+   * Separação estrita entre: (i) *Prevenção Imediata Pré-EOF*, (ii) *Prevenção Subsequente pós-1º quadro*, (iii) *First-Frame Exposure (`FFE`)*, (iv) *Taxa Realizada de Disrupção Benigna* (global e pior `CAN ID` vs. $\alpha_{\text{alvo}}$) e (v) *Eventos de Bus-Off / Quadros Normais Perdidos*.

@@ -1,4 +1,4 @@
-# Revisão Bibliográfica Formal: Sistemas de Prevenção de Intrusão (IPS) em Barramentos CAN Pós-2021
+# Revisão Bibliográfica Estruturada (Exploratória / *Scoping Review*): Sistemas de Prevenção de Intrusão (IPS) em Barramentos CAN Pós-2021
 
 **Data do levantamento:** 09 de dezembro de 2026  
 **Branch:** `v2-research`  
@@ -6,9 +6,9 @@
 
 ---
 
-## 1. Protocolo de Busca e Critérios de Seleção
+## 1. Protocolo de Busca, Critérios de Seleção e Limitações Metodológicas
 
-Para estruturar a extensão do projeto como pesquisa formal, conduzimos um levantamento sistemático reproduzível combinando **busca na base acadêmica OpenAlex** (via `literature-search-openalex` CLI) e **verificação complementar via busca web** (para resumos não indexados no OpenAlex, como *preprints* arXiv).
+Para fundamentar a extensão do projeto (`v2.0`) com rastreabilidade acadêmica, conduzimos uma **revisão bibliográfica estruturada de escopo (*scoping review* exploratória)** combinando **consultas reproduzíveis na base OpenAlex** (via `literature-search-openalex` CLI) e **verificação complementar via busca web e editoras** (para validação de autoria, *preprints* e metadados recentes). Não reivindicamos aqui uma revisão sistemática exaustiva no padrão PRISMA multi-bases.
 
 ### 1.1 Estratégias de Busca Executadas
 1. **Bola de Neve Direta (*Forward Citation Snowballing*):** Recuperação integral de todos os trabalhos que citam o artigo-semente (`cites:W4205625641`), totalizando **71 registros indexados** (2022–2026).
@@ -18,9 +18,10 @@ Para estruturar a extensão do projeto como pesquisa formal, conduzimos um levan
    * *Query B (Error Frame / Bus-Off Defense):* `("error frame" OR "active error" OR "bus-off") AND ("Controller Area Network" OR "CAN bus") AND (intrusion OR prevention OR defense OR mitigation)`, `publication_year > 2021` $\rightarrow$ 19 registros diretos.
 4. **Verificação Direta por DOI** de trabalhos temporais/correlacionais levantados em discussão prévia (`DriveShield`, `Koltai et al.`).
 
-### 1.2 Critérios de Inclusão e Exclusão
+### 1.2 Critérios de Inclusão, Exclusão e Limitações de Cobertura
 * **Incluídos:** Artigos publicados entre **2022 e 2026** em periódicos/conferências revisados por pares (IEEE, ACM, Springer, Elsevier, MDPI, SBC/JBCS) abordando: (i) IPS ativo/em linha para CAN; (ii) aceleração em hardware/controlador embarcado com restrições de tempo real; (iii) controle de risco de falsos positivos/disrupção e mitigação de *Bus-Off*; (iv) detecção temporal/furtiva em CAN; ou (v) *surveys* e estudos metodológicos sobre datasets e implantação real em CAN.
-* **Excluídos:** Trabalhos fora do domínio automotivo/CAN (ex.: nuvem genérica, IoT sem barramento CAN, *ransomware*, fraude financeira) que citavam Araujo-Filho (2021) apenas de forma genérica.
+* **Excluídos:** Trabalhos fora do domínio automotivo/CAN (ex.: nuvem genérica, IoT sem barramento CAN, *ransomware*, fraude financeira) que citavam Araujo-Filho (2021) apenas de forma genérica, bem como duplicatas entre as *queries* (`W4205625641` citing set $\cup$ *Query A* $\cup$ *Query B*), resultando nos **30 trabalhos representativos** sintetizados nas Seções 2–6.
+* **Limitações metodológicas declaradas:** (i) a recuperação primária baseou-se no índice do OpenAlex (que pode apresentar atraso de indexação ou variações de grafia/nome civil de autores, verificadas manualmente quando detectadas); e (ii) para artigos fechados atrás de *paywall* sem acesso institucional pela UFPE, a triagem e extração basearam-se em títulos, resumos estendidos e metadados públicos das editoras, enquanto textos completos acessíveis (como o artigo-semente de Araujo-Filho *et al.*, 2021, e o trabalho de Liu *et al.*, 2025) passaram por auditoria técnica integral.
 
 ---
 
@@ -43,7 +44,7 @@ A análise dos artigos selecionados evidencia que a literatura evoluiu em **cinc
 Enquanto Araujo-Filho (2021) viabilizou o bloqueio pré-EOF (`< 86 µs`) em software (Raspberry Pi 4) cortando a entrada para os primeiros $N=5$ bytes, a tendência dominante entre 2022 e 2026 para atingir tempo real foi **mover a inferência para dentro do silício (ASIC/FPGA acoplado ao controlador CAN)** — frequentemente usando modelos **supervisionados**:
 
 * **Lee *et al.* (IEEE Access, 2025 — `10.1109/access.2025.3585956`):** Integra um *Random Forest* (baseado em comparações simples) diretamente a um controlador CAN em **ASIC (MPW)**, alcançando detecção média de **`1,86 µs`** e acurácia `>99%`, viabilizando bloqueio em tempo real do nó atacante. *Limitação:* exige silício ASIC dedicado e paradigma supervisionado.
-* **Jang *et al.* (Electronics, 2026 — `10.3390/electronics15102108`):** Propõe CNN ultra-leve em *streaming* co-otimizada em hardware/software (síntese ASIC TSMC 28 nm, `70.592` portas, `2,02 mW`) integrada ao controlador CAN que gera **Error Frame** em tempo real. Adota pré-computação por ramos: **`11,46 µs`** no ramo de ID e **`5,68 µs`** após o fim do campo de dados (`>99,97%` em Car-Hacking para injeções conhecidas). *Limitação:* modelo supervisionado dependente de ASIC customizado.
+* **Jang *et al.* (Electronics, 2026 — `10.3390/electronics15102108`):** Propõe CNN ultra-leve em *streaming* co-otimizada em hardware/software (síntese ASIC TSMC 28 nm, `70.592` portas, `2,02 mW`) integrada ao controlador CAN que gera **Error Frame** em tempo real. Adota pré-computação por ramos: **`11,46 µs`** no ramo de ID e **`5,68 µs`** após o fim do campo de dados (`>99,97%` em Car-Hacking para injeções conhecidas). *Limitação:* modelo supervisionado dependente de ASIC customizado e restrito à classificação em nível de **quadro individual** (detecção de injeção de mensagens sem modelar ordem temporal, frequência inter-quadros ou correlação entre múltiplos IDs).
 * **Liu *et al.* (J-NANA, 2025 — `10.33969/j-nana.2025.050101`, cita Araujo-Filho 2021; texto integral analisado):** Propõe um método estatístico não supervisionado sobre uma matriz binária $8\times 8$ do payload (somas de linha $P_x$ e coluna $Q_y$, razões $B_x = P_x/Q_x$ e 28 razões triangulares $Z_{ij} = B_i/B_j$, com 4 features selecionadas por IQR por `CAN ID`), embarcado em **STM32F407ZGT6/MINI** + transceptor `TJA1050`.
   * *Esclarecimento arquitetural crucial (após leitura integral):* **Não realiza bloqueio ativo no barramento via *Error Frame***. A validação roda no tempo ocioso da própria ECU receptora **após o armazenamento do quadro completo na *receive mailbox*** (apenas impedindo a execução interna naquela ECU). Assim, apesar de alegar "não modificar a arquitetura da ECU", exige alterar o firmware de toda ECU receptora — e outras ECUs sem esse firmware continuam recebendo o ataque no barramento.
   * *Orçamento temporal real:* Os **`64 µs`** obtidos após otimização em aritmética inteira/*bit-shift* (reduzindo `~9×` frente aos `0,58 ms` iniciais em *float*, com pegada total de apenas `4,28 KB`: `3,03 KB` de código + `1,28 KB` de parâmetros em *structs* para 10 IDs) atendem à chegada do próximo quadro na *mailbox* (`108 bits × 2 µs = 216 µs`, erroneamente grafado como `"2 ms"`/`"216 ms"` no artigo), mas **não** cabem na janela de `38 µs` pós-8º byte para injeção de *Error Frame* pré-EOF a `500 kbps`.
@@ -81,7 +82,7 @@ Os avanços contra ataques que preservam valores individualmente válidos (o foc
 ### 3.5 *Surveys* Recentes e Críticas Metodológicas a Datasets (2023–2026)
 * **El-Fatyany *et al.* (IEEE COMST, 2026 — `10.1109/comst.2026.3674515`, cita Araujo-Filho 2021):** *Survey* 2020–2025 de IDS e IPS intra/inter-veicular; destaca a escassez de IPSs práticos frente à abundância de IDSs.
 * **Ghadi & Mohd (JBCS, 2026 — `10.5753/jbcs.2026.6140`, cita Araujo-Filho 2021):** *Survey* 2019–2025 focado em implantação real; critica explicitamente trabalhos que alegam ser *"lightweight"* ou *"real-time"* sem evidência embarcada ou análise rigorosa de tempo de execução.
-* **can-sleuth (Lampe, Kidmose & Meng, IJIS, 2025 — `10.1007/s10207-025-01038-8`):** Compara 6 datasets automotivos (`HCRL Car-Hacking`, `HCRL Survival`, `ROAD`, `UNIMORE Bus-Off/DAGA/Ventus`) contra 16 IDSs e demonstra que o `Car-Hacking` sozinho tem poder discriminativo menor e esconde *overfitting* a um único veículo, enquanto datasets mais modernos (com ataques furtivos/masquerade e separação rigorosa) diferenciam muito melhor os modelos.
+* **can-sleuth (B. Kidmose, A. B. Kidmose & W. Meng, IJIS, 2025 — `10.1007/s10207-025-01038-8`):** *(Nota: B. Kidmose publicou revisões anteriores como B. Lampe, grafia que ainda aparece em registros do OpenAlex.)* Compara 6 datasets automotivos (`HCRL Car-Hacking`, `HCRL Survival`, `ROAD`, `UNIMORE Bus-Off/DAGA/Ventus`) contra 16 IDSs e demonstra que o `Car-Hacking` sozinho tem poder discriminativo menor e esconde *overfitting* a um único veículo, enquanto datasets mais modernos (com ataques furtivos/masquerade e separação rigorosa) diferenciam muito melhor os modelos.
 * **Lampe & Meng (IEEE COMST, 2023 — `10.1109/comst.2023.3309864`, cita Araujo-Filho 2021)** e **Wang *et al.* (IEEE Network, 2024 — `10.1109/mnet.2024.3486220`):** Revisões estruturais sobre desafios de implantação em redes CAN.
 
 ---
@@ -94,7 +95,7 @@ Os avanços contra ataques que preservam valores individualmente válidos (o foc
 | **Jichici *et al.*** (2022) | IPS | Determinístico (SAE J1939) | Sim (*Error Flag* em linha) | Sim (regras J1939) | Controladores automotivos | Não (mas exige J1939) | Não (determinístico) |
 | **Liu *et al.*** (2025) *(lido na íntegra)* | IPS (ECU) | Não sup. (razões matriz $8\times 8$ + IQR) | Não no fio (descarte na *receive mailbox* pós-EOF) | Não | STM32F407 (`64 µs` int; `4,28 KB`) | Sim (firmware de cada ECU receptora) | Força `0%` FP esticando IQR (frágil) |
 | **Lee *et al.*** (2025) | IPS | Supervisionado (*Random Forest*) | Sim (integrado ao controlador) | Não | **ASIC** MPW (`1,86 µs`) | Sim (novo controlador) | Não |
-| **Jang *et al.*** (2026) | IPS | Supervisionado (CNN *streaming*) | Sim (*Error Frame* pré-EOF) | Não | **ASIC 28 nm** (`11,46 + 5,68 µs`) | Sim (novo controlador) | Não |
+| **Jang *et al.*** (2026) | IPS | Supervisionado (CNN *streaming*) | Sim (*Error Frame* pré-EOF) | Não (quadro individual) | **ASIC 28 nm** (`11,46 + 5,68 µs`) | Sim (novo controlador) | Não |
 | **CANTXSec** (2025) | IDPS | Determinístico (ativação TX) | Sim (FIAs `100%`) | Sim (origem física) | MCU (STM32/Arduino) | Sim (pinos TX físicos) | Determinístico |
 | **MichiCAN** (2025) | IPS | Determinístico (*bit-level*) | Sim (*Bus-Off* no atacante) | Parcial (DoS/arbitr.) | MCU integrado (veículo real) | Sim (FW/MCU integrado) | Sim (foco DoS/Spoof) |
 | **Song *et al.*** (2026) | IPS | Protocolar (6º tipo de erro) | Sim (*Cybersecurity Error Frame*) | Sim (*impersonation/replay*) | FPGA / CANoe | Sim (altera ISO 11898) | Diferencia ruído/ataque |
@@ -105,18 +106,18 @@ Os avanços contra ataques que preservam valores individualmente válidos (o foc
 
 ---
 
-## 5. Lacunas de Pesquisa Identificadas (*Research Gaps*)
+## 5. Posicionamento Científico e Oportunidade na Interseção da Literatura
 
-A revisão sistemática de 2022–2026 evidencia **quatro lacunas reais e defensáveis** onde a continuação do nosso projeto (`v2.0`) tem espaço genuíno para contribuir:
+Em vez de reivindicar lacunas absolutas isoladas — dado que cada subproblema já possui avanços importantes em vertentes específicas (ASIC/FPGA em linha, IDSs temporais pós-recepção ou controle de risco em janelas de software) —, o levantamento de 2022–2026 mostra que a contribuição defensável da `v2.0` reside exatamente na **interseção simultânea de quatro propriedades que permanecem desconectadas na literatura examinada**:
 
-1. **Lacuna 1 — Custo vs. Adaptação Zero-Day em IPS Pré-EOF sem Hardware Customizado:**
-   Os trabalhos pós-2021 que bloqueiam quadros antes do EOF migraram quase totalmente para **ASIC/FPGA dedicado** (Lee 2025, Jang 2026) usando modelos **supervisionados**, ou exigem **modificações físicas/protocolares** nas ECUs (`CANTXSec`, `MichiCAN`, 6º erro ISO 11898, `Bitrate Hopping`). Mesmo Liu *et al.* (2025), apesar do baixo custo (`STM32F407`), operam apenas na *receive mailbox* pós-recepção (exigindo firmware em cada ECU receptora e excedendo em `64 µs` os `38 µs` pós-8º byte). Assim, o nicho de **IPS ativo pré-EOF não supervisionado *plug-and-play* em software/hardware de baixo custo** (nó único no barramento, sem DBC e sem modificar ECUs) permanece praticamente inexplorado após Araujo-Filho (2021).
-2. **Lacuna 2 — Auto-confinamento (*Bus-Off*) causado por Falsos Positivos do próprio IPS:**
-   Enquanto o `ARGUS` (IEEE IoT J., 2026) comprova que a comunidade de topo reconhece hoje que **controlar a taxa de disrupção benigna é tão crucial quanto a acurácia de detecção**, nem o `ARGUS` nem os IPSs em ASIC/MCU modelam a dinâmica física de **confinamento de erros CAN 2.0A (`TEC += 8` $\to$ `Error Passive` $\to$ `Bus-Off`)** gerada pelos próprios *Active Error Flags* do IPS. A combinação da nossa arquitetura **Dual-Cache em dois estágios** com **controle calibrado de risco / resposta graduada em 3 zonas (`Eixo 1`)** é uma ponte direta e inédita entre `Araujo-Filho (2021)` e `ARGUS (2026)`.
-3. **Lacuna 3 — Contexto Temporal Causal Desacoplado do Caminho Crítico (`< 86 µs`):**
-   Todos os detectores eficazes contra ataques furtivos *in-range* (`DriveShield`, `Koltai`, `QLSTM/QCAE`, `ARGUS`, `MR-TCN`) excedem a janela de `86 µs` por uma a três ordens de grandeza (`0,25 ms` a `> 100 ms`). O desenho de mecanismos temporais **causais, assíncronos e leves** que protegem contra *Replay*, *DoS* e *Spoofing* furtivo sem inviabilizar o Estágio 1 síncrono continua em aberto.
-4. **Lacuna 4 — Rigor Experimental (Datasets Modernos e Splits Sem Vazamento):**
-   Conforme alertam `can-sleuth` (2025), `ARGUS` (2026) e `Ghadi & Mohd` (2026), resultados restritos ao `Car-Hacking` com partições aleatórias já não bastam para publicação competitiva. Validar a `v2.0` sob **splits estritamente cronológicos**, incluindo traços contínuos com ataques temporais reais (`OpelAstra`/`RenaultClio` já locais e, futuramente, o dataset **ROAD** com ataques *masquerade* reais), eleva substancialmente a solidez científica do portfólio/artigo.
+1. **Restrição Física de IPS Ativo Pré-EOF sem Modificar ECUs Existentes:**
+   Entre os trabalhos analisados que efetivamente interrompem o quadro malicioso antes do `EOF`, a maioria recorre a **controladores customizados em ASIC/FPGA** com modelos supervisionados (Lee 2025, Jang 2026) ou a **intervenções físicas/protocolares** nas ECUs (`CANTXSec`, `MichiCAN`, 6º tipo de erro ISO 11898, `Bitrate Hopping`). Soluções econômicas em MCU padrão, como Liu *et al.* (2025, `STM32F407`), validam apenas na *receive mailbox* pós-EOF (`64 µs` após o quadro completo, exigindo firmware em cada ECU receptora). Permanece pouco explorado o espaço de um **nó IPS autônomo de baixo custo**, acoplado ao barramento sem DBC proprietário e sem alterar as ECUs originais (exigindo apenas interface de captura/atuação em nível de bit, como PIO/MCU/CPLD, para superar a limitação pós-EOF de controladores SPI como o `MCP2515`).
+2. **Contexto Temporal Causal compatível com o Orçamento de Decisão Pré-EOF:**
+   Nos estudos revisados, os detectores capazes de capturar ataques furtivos *in-range* e *masquerade* (`DriveShield`, `Koltai`, `QLSTM/QCAE` em FPGA, `ARGUS`, `MR-TCN`) operam sobre janelas completas com latências entre `0,25 ms` e dezenas de milissegundos — atuando como IDSs ou políticas pós-janela, fora do orçamento sub-`86 µs` pré-EOF. Projetar representações temporais **estritamente causais e pré-computáveis** que informem a decisão rápida sem violar esse orçamento de cauda constitui uma questão técnica aberta e bem delimitada.
+3. **Resposta Graduada com Controle Empírico/Adaptativo de Disrupção Benigna:**
+   O `ARGUS` (IEEE IoT J., 2026) estabeleceu um marco importante ao tratar a prevenção veicular sob um orçamento explícito $\alpha$ de disrupção benigna, porém opera na escala de `~0,80 ms` por janela e assume garantias *split-conformal* sem acoplamento ao protocolo físico. Adaptar a ideia de **decisão graduada calibrada (3 zonas + verificação assíncrona em segundo estágio)** ao regime estritamente causal e não-permutável de quadros CAN em trânsito conecta diretamente a linha de `Araujo-Filho (2021)` à formulação de risco de `ARGUS (2026)`.
+4. **Avaliação Sistêmica do Confinamento de Erros CAN 2.0A (`TEC` / `Error Passive` / `Bus-Off`) sob Splits Cronológicos:**
+   Nem os IPSs em ASIC/FPGA revisados nem frameworks de controle de risco como o `ARGUS` quantificam como falsos positivos residuais e políticas de cache interagem com os contadores nativos de erro do padrão CAN 2.0A (`TEC += 8` por *Active Error Flag* até `Error Passive` e `Bus-Off`). Combinar essa modelagem sistêmica do barramento com **particionamento estritamente cronológico sem vazamento** e datasets com ataques temporais/furtivos reais (`OpelAstra`/`RenaultClio` e, futuramente, `ROAD`, atendendo às recomendações de `can-sleuth` 2025 e `Ghadi & Mohd` 2026) confere rigor experimental diferenciado ao projeto.
 
 ---
 
@@ -142,7 +143,7 @@ A revisão sistemática de 2022–2026 evidencia **quatro lacunas reais e defens
 16. W. Hellemans *et al.*, "Toward a Real-Time Intrusion Detection System for Modern In-Vehicle Networks," *IEEE Trans. Intelligent Transportation Systems*, 2025. https://doi.org/10.1109/tits.2025.3590301
 17. Z. Yu *et al.*, "LIDS: A Lightweight Intrusion Detection System for Controller Area Network," *IEEE Trans. Computer-Aided Design of Integrated Circuits and Systems*, 2025. https://doi.org/10.1109/tcad.2025.3543431
 18. H. Jia *et al.*, "Driveshield: Unmasking stealthy attacks on CAN bus via adversarial spatiotemporal feature learning," *J. King Saud Univ. - Comput. Inf. Sci.*, 2025. https://doi.org/10.1007/s44443-025-00273-2
-19. B. Lampe, A. B. Kidmose, and W. Meng, "can-sleuth: Sleuthing out the capabilities, limitations, and performance impacts of automotive intrusion detection datasets," *Int. J. Information Security*, 2025. https://doi.org/10.1007/s10207-025-01038-8
+19. B. Kidmose (née Lampe), A. B. Kidmose, and W. Meng, "can-sleuth: Sleuthing out the capabilities, limitations, and performance impacts of automotive intrusion detection datasets," *Int. J. Information Security*, vol. 24, art. 193, 2025. https://doi.org/10.1007/s10207-025-01038-8
 20. H. Im, D. Lee, and S. Lee, "A Novel Architecture for an Intrusion Detection System Utilizing Cross-Check Filters for In-Vehicle Networks," *Sensors*, 2024. https://doi.org/10.3390/s24092807
 21. S. Li *et al.*, "A Cloud Collaborative-Based Intrusion Detection and Prevention System for IVN," *IEEE Trans. Cognitive Communications and Networking*, 2024. https://doi.org/10.1109/tccn.2024.3516052
 22. R. Saini and R. Islam, "Reconfigurable CAN Intrusion Detection and Response System," *Electronics*, 2024. https://doi.org/10.3390/electronics13132672
