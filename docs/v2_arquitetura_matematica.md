@@ -34,7 +34,7 @@ $$T_{\text{code\_budget}}(N=5) = 86\,\mu\text{s} - \big(T_{\text{rx\_decode}} + 
 $$T_{\text{code\_budget}}(N=8,\;\text{pós-}D_7) = 38\,\mu\text{s} - \big(T_{\text{rx\_decode}} + T_{\text{io/ipc}} + T_{\text{tx\_prop}} + T_{\text{os\_jitter}}\big)$$
 
 > **Bloqueador de Hardware Identificado (`MCP2515` SPI convencional):** O controlador `MCP2515` (citado no artigo-base de 2021) transfere o quadro do *Message Assembly Buffer (MAB)* para `RXB0`/`RXB1` e gera interrupção SPI **somente após o `EOF`**, além de não oferecer comando SPI para injetar 6 bits dominantes arbitrários no meio de um quadro alheio.  
-> Assim, uma bancada física real (`v1.1`/`v2.0`) exige **desserialização bit a bit direta do pino `CAN_RX` do transceptor (`MCP2551`/`TJA1050`)** (*bit unstuffing* em tempo real) e **acionamento direto de `CAN_TX` por 6 tempos de bit ($12\,\mu\text{s}$)** via PIO (`RP2040`/`RP2350`, com precedente em `can2040`), MCU dedicado ou CPLD/FPGA. Adicionalmente, executar a inferência inteira dos Níveis 0–1 **localmente no mesmo MCU/PIO** elimina o salto $T_{\text{io/ipc}}$ até uma Raspberry Pi 4 no caminho crítico.
+> Assim, uma bancada física real (`v1.1`/`v2.0`) exige **desserialização bit a bit direta do pino `CAN_RX` do transceptor (`MCP2551`/`TJA1050`)** (*bit unstuffing* em tempo real) e **acionamento direto de `CAN_TX` por 6 tempos de bit ($12\,\mu\text{s}$)** via PIO (`RP2040`/`RP2350`, com precedente de infraestrutura de comunicação em `can2040`), MCU dedicado ou CPLD/FPGA — hipótese física de temporização e sincronização de *Error Flag* que permanece sujeita à validação em bancada/osciloscópio na `v1.1`. Adicionalmente, executar a inferência inteira dos Níveis 0–1 **localmente no mesmo MCU/PIO** elimina o salto $T_{\text{io/ipc}}$ até uma Raspberry Pi 4 no caminho crítico.
 
 ### 1.3 Linha do Tempo em Quatro Marcos Causais
 
@@ -56,7 +56,7 @@ SOF ─[38us]─▶ FIM ID+DLC ─[80us]─▶ FIM D4 (N=5) ─[48us]─▶ FIM 
 2. **Guarda Temporal de Cadência $\Delta t_i$ ($\mathcal{O}(1)$):**
    Com relógio monotônico inteiro (`ts_ns`), para `CAN ID` conhecido com último carimbo confirmado `last_valid_ns`:
    $$\Delta t_i = t_{\text{atual}} - t_{\text{último válido}}(i), \qquad R_{\Delta t}(i, t) = \max\!\left(0,\; \frac{\mu_{\Delta t, i} - \Delta t_i}{\sigma_{\Delta t, i} + \epsilon_{\Delta t}}\right)$$
-   *(Note-se que $R_{\Delta t}$ é unilateral — penaliza apenas intervalos anormalmente curtos $\Delta t_i < \mu_{\Delta t, i}$ típicos de *DoS*/*Replay* acelerado; lacunas maiores $\Delta t_i > \mu_{\Delta t, i}$ decorrentes de quadros pendentes no Estágio 2 não geram penalidade em $R_{\Delta t}$, sendo tratadas separadamente em `L1`/`L2` via `pending_s2_count`).*
+   *(Note-se que $R_{\Delta t}$ é unilateral — penaliza apenas intervalos anormalmente curtos $\Delta t_i < \mu_{\Delta t, i}$ típicos de *DoS*/*Replay* acelerado; lacunas maiores $\Delta t_i > \mu_{\Delta t, i}$ não geram penalidade em $R_{\Delta t}$, sendo compensadas de forma limitada em `L1`/`L2` via $g_{\text{eff}}$ derivado do tempo real decorrido, conforme Seção 2.3).*
 
 ---
 
@@ -77,30 +77,36 @@ Por isso, a `v2.0` define dois regimes operacionais **fisicamente realizáveis e
 ### 2.2 Particionamento em Três Tabelas de Cache 2 (Prefixo vs. Quadro Completo Pós-`D7`)
 Para eliminar tanto o *bypass* irrestrito da `Cache2_ALLOW` quanto a recorrência de ataques exclusivos no sufixo sem bloquear prefixos legítimos, a `Cache 2` divide-se em **três tabelas estáticas de capacidade fixa**:
 
-1. **`Cache2_ALLOW` (Prefixo + Sufixo Vinculado, consultada na Fase B1 e auditada na Fase B2):**
+1. **`Cache2_ALLOW` (Prefixo + Sufixo Vinculado + Quarentena `PENDING_SUFFIX_AUDIT`):**
    * Armazena o prefixo $P = (c_t, D_0 \dots D_4)$ **vinculado** ao sufixo completo validado $S_{\text{aprov}} = (D_5, D_6, D_7)$, além de `expires_ns` e `uses_left`.
-   * **Na Fase B1 (após `D4`):** se $P$ acerta `Cache2_ALLOW` e a guarda $\Delta t_i$ é satisfeita, suprime o bloqueio do Estágio 1 (evitando `TEC += 8` em falsos positivos repetidos de `iForest_5F`) e marca `VERIFY_SUFFIX_AT_D7`.
-   * **Na Fase B2 (logo após `D7`, $\mathcal{O}(1)$ dentro dos `38 µs` pré-EOF):** compara $S_{\text{rx}}$ com $S_{\text{aprov}}$. Se $S_{\text{rx}} \ne S_{\text{aprov}}$, a entrada `Cache2_ALLOW` é **imediatamente revogada** e o quadro completo é despachado com prioridade ao `Worker_Stage2`. *(Não injeta Error Flag automaticamente nessa 1ª divergência para não bloquear contadores legítimos de aplicação em `D5..D7`, delegando o veredito ao Estágio 2 — opcionalmente configurável como bloqueio imediato pós-`D7` em IDs estáticos sem contador).*
+   * **Na Fase B1 (após `D4`):** se $P$ acerta `Cache2_ALLOW` (e não está em quarentena) e a guarda $\Delta t_i$ é satisfeita, suprime o bloqueio do Estágio 1 (evitando `TEC += 8` em falsos positivos repetidos de `iForest_5F`) e marca `VERIFY_SUFFIX_AT_D7`.
+   * **Na Fase B2 (logo após `D7`, $\mathcal{O}(1)$ dentro dos `38 µs` pré-EOF):** compara $S_{\text{rx}}$ com $S_{\text{aprov}}$. Se $S_{\text{rx}} \ne S_{\text{aprov}}$:
+     1. A entrada `Cache2_ALLOW` é **imediatamente revogada**;
+     2. O prefixo $P$ entra em estado de **quarentena `PENDING_SUFFIX_AUDIT`** na `Cache 1` (TTL curto limitado até o veredito do Estágio 2), garantindo que **qualquer quadro subsequente com prefixo $P$ durante a validação pendente seja mantido sob observação e auditado pós-`D7` no Estágio 2** (nunca escapando silenciosamente por `ALLOW` direto no 5º byte);
+     3. O quadro completo é despachado com prioridade ao `Worker_Stage2`. **Se a fila $Q_{\max}$ estiver cheia nesse caminho pós-`D7`**, aplica-se a mesma política determinística **Fail-Closed (`BLOCK` pré-EOF na Fase B2)**, incrementando `stage2_queue_drops`.
+     *(Na 1ª divergência com fila disponível, não se bloqueia automaticamente antes do veredito do Estágio 2 para não derrubar contadores legítimos de aplicação em `D5..D7` — configurável como bloqueio imediato pós-`D7` em IDs estáticos sem contador).*
 2. **`Cache2_BLOCK_PREFIX` (Prefixos Anômalos, consultada na Fase B1 após `D4`):**
-   * Indexada por $P = (c_t, D_0 \dots D_4)$. **Só admite inserção quando o próprio prefixo $P$ violou o Estágio 1 ($S_{\text{static}}$ ou $S_{\text{temp}}$) E o quadro completo foi confirmado como `BLOCK` pelo Estágio 2.**
+   * Indexada por $P = (c_t, D_0 \dots D_4)$ com **comparação exata dos 51 bits** (`11b ID + 40b prefixo`). **Só admite inserção quando o próprio prefixo $P$ violou o Estágio 1 E o quadro completo foi confirmado como anomalia de alta confiança pelo Estágio 2 ($s_2 < \tau_{\text{block\_cache}}$)**, com TTL curto limitado e cota `uses_left`.
    * Bloqueia pré-EOF já no 5º byte (`86 µs` nominais) qualquer repetição de rajada do prefixo malicioso.
-3. **`Cache2_BLOCK_FULL` (Assinaturas de 8 Bytes, consultada na Fase B2 após `D7`):**
-   * Tabela compacta indexada pelos **8 bytes completos `(CAN_ID, D0..D7)`** (via hash 64-bit / `4-Way Set-Associative`).
-   * **Admissão:** quando um quadro possui prefixo $P$ benigno (ou compartilhado com tráfego normal) e o Estágio 2 confirma anomalia restrita ao sufixo $S_{\text{rx}}$, o sistema **não** insere $P$ em `Cache2_BLOCK_PREFIX`, mas insere a tupla exata `(CAN_ID, D0..D7)` em **`Cache2_BLOCK_FULL`**.
-   * **Atuação pré-EOF na Fase B2 (após `D7`):** uma consulta $\mathcal{O}(1)$ (~`100–200 ns` em C, muito abaixo de $T_{\text{code\_budget}}(N=8)$) identifica qualquer reincidência exata de `(P, S_bad)` e aciona o *Active Error Flag* **antes do `EOF`**, prevenindo ataques repetidos no sufixo sem jamais bloquear quadros legítimos `(P, S_legit)`!
+3. **`Cache2_BLOCK_FULL` (Assinaturas Exatas de 75 Bits, consultada na Fase B2 após `D7`):**
+   * Tabela compacta indexada por hash de 64 bits em arranjo `4-Way Set-Associative`, **com comparação obrigatória e exata da chave completa de 75 bits (`11b CAN_ID + 64b D0..D7`) antes de qualquer bloqueio** (o hash atua estritamente como índice de busca, eliminando falsos bloqueios por colisão).
+   * **Política anti-envenenamento (Admissão, Margem e TTL curto):** quando um quadro possui prefixo $P$ benigno e o Estágio 2 confirma anomalia restrita ao sufixo $S_{\text{rx}}$, o sistema **não** insere $P$ em `Cache2_BLOCK_PREFIX`. A assinatura de 75 bits só é admitida em `Cache2_BLOCK_FULL` se o escore do Estágio 2 ultrapassar a **margem de alta confiança** ($s_2 < \tau_{\text{block\_cache}}$, com histerese opcional `k_confirm >= 1` avaliada experimentalmente) e recebe **TTL curto assimétrico** (ex.: `10–50 ms`) + `uses_left` limitado, garantindo autorrecuperação rápida caso ocorra falso positivo residual do Estágio 2 em um sinal periódico.
+   * **Atuação pré-EOF na Fase B2 (após `D7`):** uma consulta $\mathcal{O}(1)$ (~`100–200 ns` em C) identifica qualquer reincidência exata de `(P, S_bad)` e aciona o *Active Error Flag* **antes do `EOF`**, sem jamais bloquear quadros legítimos `(P, S_legit)`.
 
-### 2.3 Ordenação Monotônica, Múltiplos Quadros Pendentes e Fila Limitada (*Backpressure*)
+### 2.3 Ordenação Monotônica, Compensação Temporal Limitada e Fila *Fail-Closed*
 Para manter determinismo quando quadros chegam mais rápido que a conclusão do `Worker_Stage2`:
 1. **Número de Sequência Global Monotônico (`uint64_t frame_seq`):** Atribuído na chegada de cada quadro (`1, 2, 3, ...`).
 2. **Regra de *Commit* Monotônico (`seq > last_committed_seq`) e Política Explícita para Quadros Tardios:**
-   * Se o Estágio 2 aprovar tardiamente `seq_1` após um quadro mais recente `seq_2 > seq_1` já ter atualizado o estado temporal daquele ID, o veredito tardio **atualiza apenas `Cache2_ALLOW`**, sendo **intencionalmente descartado para mutação de estado temporal** (evitando retrocesso de `last_valid_ns`, `EMA` ou janelas `AR` sem exigir buffers complexos de *rollback*/*replay* em tempo real).
-   * Toda ocorrência desse descarte é contabilizada na métrica auditável `late_s2_state_skips`.
-3. **Contador de Pendências por ID (`uint16_t pending_s2_count`):**
-   * Substitui um indicador booleano simples por um contador exato (incrementado ao enfileirar quadro do ID $i$ no Estágio 2 e decrementado na conclusão).
-   * Quando `pending_s2_count > 0` na chegada de um quadro subsequente do ID $i$, o cálculo de `L1`/`L2` sabe que o salto desde `last_valid_ns` cobre $g = 1 + \text{pending\_s2\_count}$ passos nominais (escalando a tolerância de variação de payload por $\sqrt{g}$ ou sinalizando `gap_steps = g`), evitando falsos positivos espúrios causados por quadros benignos ainda em análise.
-4. **Fila Limitada do Estágio 2 com *Fail-Closed* sob Saturação:**
+   * Se o Estágio 2 aprovar tardiamente `seq_1` após um quadro mais recente `seq_2 > seq_1` já ter atualizado o estado temporal daquele ID, o veredito tardio **atualiza apenas `Cache2_ALLOW`**, sendo **intencionalmente descartado para mutação de estado temporal** (evitando retrocesso de `last_valid_ns`, `EMA` ou janelas `AR` sem exigir buffers complexos de *rollback*/*replay*).
+   * Toda ocorrência desse descarte é contabilizada em `late_s2_state_skips`.
+3. **Separação entre `pending_s2_count` (Telemetria) e `g_eff` (Distância Temporal Real Limitada):**
+   * O contador `pending_s2_count` registra apenas quantas tarefas do ID $i$ estão em voo no Estágio 2 (telemetria e pressão de fila) e **nunca** é usado diretamente como multiplicador de tolerância — pois (i) um quadro posterior liberado diretamente pode já ter avançado `last_valid_ns`, e (ii) um atacante não deve poder inflar a tolerância do detector gerando pendências na fila.
+   * Em `L1`/`L2`, o fator de passo efetivo $g_{\text{eff}}$ é calculado **exclusivamente a partir do intervalo temporal real desde o último estado confirmado**, com teto rígido $g_{\max}$ (ex.: $g_{\max} = 2$):
+     $$g_{\text{eff}} = \begin{cases} 1, & \text{se } \Delta t_i \le 1{,}5\,\mu_{\Delta t, i} \\ \min\!\Big(g_{\max},\; \operatorname{round}(\Delta t_i / \mu_{\Delta t, i})\Big), & \text{se } \Delta t_i > 1{,}5\,\mu_{\Delta t, i} \end{cases}$$
+   * Assim, injeções em rajada ($\Delta t_i \le \mu_{\Delta t, i}$) sempre têm $g_{\text{eff}} = 1$, e mesmo omissões genuínas nunca relaxam a escala além de $\sqrt{g_{\max}}$.
+4. **Fila Limitada do Estágio 2 com *Fail-Closed* Uniforme (Fases B1 e B2):**
    * A fila de entrada do `Worker_Stage2` possui capacidade estática fixa $Q_{\max}$ (ex.: `64` ou `128` *slots*, deduplicados pela `Cache 1`).
-   * Sob fila cheia (`queue_count == Q_max`), o Coordenador **nunca bloqueia nem degrada para `ALLOW`**: todo novo `SOFT_SUSPECT` reverte deterministicamente para **`BLOCK` imediato (*Fail-Closed*)**, registrando `stage2_queue_drops`.
+   * Sob fila cheia (`queue_count == Q_max`), o Coordenador **nunca bloqueia nem degrada para `ALLOW`**: tanto novos `SOFT_SUSPECT` na Fase B1 quanto divergências de sufixo na Fase B2 revertem deterministicamente para **`BLOCK` pré-EOF (*Fail-Closed*)**, registrando `stage2_queue_drops`.
 
 ---
 
@@ -113,13 +119,9 @@ Em séries temporais automotivas, autocorrelação e mudanças de regime operaci
    * Como a taxa final de bloqueios depende não apenas dos limiares do detector, mas também de `Cache2_ALLOW`, `Cache2_BLOCK_*`, Modos A/B e saturação da fila $Q_{\max}$, os limiares calibrados são **sempre validados pela taxa ponta a ponta da arquitetura completa** no bloco de calibração e no bloco de teste.
 2. **Calibração Estática Cronológica (Padrão Obrigatório do Marco 1):**
    * No bloco cronológico reservado $\mathcal{D}_{\text{cal}}$, extraem-se os quantis empíricos de não-conformidade para $m$ escores ($S_{\text{static}}, S_{\text{temp}}, R_{\Delta t}$) com correção conservadora de Bonferroni ($\alpha_{\text{hard}}/m$ e $\alpha_{\text{soft}}/m$). Trata-se de **calibração empírica cronológica**, sem reivindicar garantia teórica *distribution-free* sob mudança de regime.
-3. **Variante Experimental Opcional — *Proxy-Feedback ACI* (Pós-Marco 1):**
-   * O ACI clássico (Gibbs & Candès) exige um indicador $\text{err}_t \in \{0, 1\}$ atualizado **ao longo da sequência de quadros** — atualizar somente quando ocorre um falso positivo faria $\alpha_t$ decair monotonicamente até o limite inferior ($\alpha_{\text{alvo}} - 1 < 0$).
-   * Para testar adaptação online de forma matematicamente bem posta, define-se o **ACI com *Proxy-Feedback* sobre quadros não-ataque**:
-     * A atualização é executada em **todo quadro $t$ não confirmado como ataque (`BLOCK`) pelo Estágio 2** (excluindo ataques confirmados para que rajadas reais não distorçam o limiar);
-     * Define-se o indicador *proxy* $\widehat{\text{err}}_t = 1$ se o Estágio 1 gerou alerta e o Estágio 2 o reclassificou como benigno (`ALLOW`), e $\widehat{\text{err}}_t = 0$ caso o Estágio 1 tenha liberado o quadro diretamente (`ALLOW`);
-     * Atualiza-se $\alpha_{t+1} = \operatorname{clamp}\big(\alpha_t + \gamma(\alpha_{\text{alvo}} - \widehat{\text{err}}_t),\; \alpha_{\min},\; \alpha_{\max}\big)$.
-   * Declara-se explicitamente que $\widehat{\text{err}}_t$ usa o Estágio 2 como **oráculo *proxy* imperfeito** (assumindo alta precisão do Estágio 2 sobre quadros benignos) e avalia-se empiricamente se o controlador reduz a deriva de $\text{FPR}_{\text{e2e}}$ sob troca de regime de condução (e, em paralelo, compara-se com um controlador de `FDR` sobre alertas).
+3. **Extensão Experimental Futura (Fora do Marco 1) — Controlador Adaptativo de Discordância S1/S2 (Inspirado em ACI):**
+   * O ACI clássico (Gibbs & Candès) exige feedback verdadeiro de erro em cada passo; no nosso sistema em operação, quadros bloqueados em `Modo A` não chegam ao Estágio 2 e quadros liberados diretamente pelo Estágio 1 podem conter falsos negativos. Logo, qualquer feedback online baseado no Estágio 2 mede a **discordância verificável entre S1 e S2**, e **não** controla diretamente o $\text{FPR}_{\text{e2e}}$ real.
+   * Por essa razão, **ACI fica explicitamente adiado para fora dos Marcos 1 e 2**. Caso seja investigado futuramente como experimento isolado sob mudança de regime, ele ajustará **apenas a fronteira $\tau_{\text{safe}}$** (mantendo $\tau_{\text{hard}}$ fixo e ultra-conservador), sendo avaliado estritamente como controlador experimental de discordância S1/S2 e nunca apresentado como garantia de controle de $\text{FPR}_{\text{e2e}}$.
 
 ---
 
@@ -133,9 +135,9 @@ Em séries temporais automotivas, autocorrelação e mudanças de regime operaci
 ### Nível 1 — Estatísticas Incrementais Multi-Escala por `CAN ID` ($\mathcal{O}(1)$)
 Para cada `CAN ID` conhecido (`slot` $\in [0, M_{\text{ids}}-1]$) e byte $b \in \{0..4\}$:
 $$\mu_{i,t}^{(b)} = (1 - \lambda)\,\mu_{i,t-1}^{(b)} + \lambda\,x_{i,t}^{(b)}, \qquad \lambda \in \left\{\frac{1}{16}, \frac{1}{32}\right\}$$
-$$R_{\text{L1}}(i, t) = \max_{b \in \{0..4\}} \left(\frac{|x_{t,b} - x_{i,t-1}^{(b)}|}{\sqrt{g}\,\sigma_{\Delta, i, b} + \epsilon}\right) + \beta \cdot \frac{1}{5}\sum_{b=0}^{4} \frac{|x_{t,b} - \mu_{i,t-1}^{(b)}|}{\sigma_{\text{ema}, i, b} + \epsilon}, \qquad \epsilon = 0{,}5$$
-onde $g = 1 + \text{pending\_s2\_count}$ ajusta a escala do salto quando há quadros benignos pendentes no Estágio 2.
-* **Pegada de memória:** `~64 B`/ID $\times 85 \approx 5{,}4\text{ KB}$ (cópia única) $\to$ **`~16,3 KB` com *SPSC Triple Buffering*** (residente em L1D de 32 KB).
+$$R_{\text{L1}}(i, t) = \max_{b \in \{0..4\}} \left(\frac{|x_{t,b} - x_{i,t-1}^{(b)}|}{\sqrt{g_{\text{eff}}}\,\sigma_{\Delta, i, b} + \epsilon}\right) + \beta \cdot \frac{1}{5}\sum_{b=0}^{4} \frac{|x_{t,b} - \mu_{i,t-1}^{(b)}|}{\sigma_{\text{ema}, i, b} + \epsilon}, \qquad \epsilon = 0{,}5$$
+onde $g_{\text{eff}} \in [1, g_{\max}]$ é derivado exclusivamente do intervalo real $\Delta t_i / \mu_{\Delta t, i}$ (Seção 2.3).
+* **Pegada de memória:** `~64 B`/ID $\times 85 \approx 5{,}4\text{ KB}$ (cópia única) $\to$ **`~21,7 KB` totais** (`1` estado autoritativo privado do escritor + `3` buffers do *SPSC Triple Buffering*, abaixo da capacidade típica de 32 KB da L1D — residência real em cache a confirmar empiricamente).
 * **Ressalva Científica (Multimodalidade):** Sinais CAN exibem múltiplos regimes normais; uma única EMA e $\sigma$ por ID podem sofrer picos em manobras abruptas — motivando a Política de 3 Zonas e a comparação contra os Níveis 2 e 3.
 
 ### Nível 2 — Preditor Causal Pré-Computado entre Frames (`AR(k=4)` / `Micro-MLP`)
@@ -145,52 +147,59 @@ onde $g = 1 + \text{pending\_s2\_count}$ ajusta a escala do salto quando há qua
 * **Variante 2b — `Micro-MLP` Causal (`33 -> 16 (ReLU) -> 5`):**
   * *Por ID:* `629` parâmetros $\times 85$ IDs $\approx$ **`213,9 KB` em `float32`** (**`~107 KB` em `int16`**, residente em **L2**).
   * *Compartilhada com Embedding de ID (`[Emb(c_i) || janela] -> 24 -> 5`):* `< 12 KB` totais (alternativa compacta em L1).
-* **Escore no 5º byte:** $R_{\text{L2}}(i, t) = \max_{b \in \{0..4\}} |x_{t,b} - \hat{x}_{i,t,b}| / (\sqrt{g}\,\sigma_{\text{res}, i, b} + \epsilon)$, usando $\hat{x}_{i,t}^{(5)}$ pré-computado pós-`ALLOW`.
+* **Escore no 5º byte:** $R_{\text{L2}}(i, t) = \max_{b \in \{0..4\}} |x_{t,b} - \hat{x}_{i,t,b}| / (\sqrt{g_{\text{eff}}}\,\sigma_{\text{res}, i, b} + \epsilon)$, usando $\hat{x}_{i,t}^{(5)}$ pré-computado pós-`ALLOW`.
 
 ### Nível 3 — *ID-Triggered KV-Cached Cross-ID Micro-Attention* (Hipótese Experimental Independente)
-Para corrigir invariância à permutação, diluição por IDs rápidos e persistência de estados obsoletos:
-1. **Tabela `KV-Cache` por Último Estado de Cada ID (`PerIdKVCache`, $M_{\text{ctx}} \in \{32, 64\}$) vs. FIFO-16 (ablação):**
-   * Mantém 1 slot `(frame_seq, ts_ns, K, V)` para o último quadro aprovado de cada `CAN ID` ativo.
-2. **Causalidade Explícita e Máscara de Expiração por Idade Máxima ($T_{\max}$):**
-   * Ao consultar a tabela na Fase A para um quadro atual com `(seq_t, t_now)`, cada slot $m$ é lido do seu *SPSC Triple Buffer* individual (garantindo consistência intra-slot sem trava global) e **só participa da atenção se satisfizer simultaneamente**:
+Para corrigir invariância à permutação, diluição por IDs rápidos, persistência de estados obsoletos e capacidade/fallback:
+1. **Tabela `KV-Cache` Dimensionada sem *Eviction* para IDs Conhecidos (`M_max = 128` slots) e Seleção de Contexto:**
+   * A tabela física comporta até **`M_max = 128` slots** (indexação direta por `id_slot`, cobrindo integralmente todos os ~85 IDs de um veículo sem perda nem *eviction* de IDs lentos!).
+   * Caso se deseje restringir o custo de atenção na Fase A a um subconjunto menor ($M_{\text{ctx}} \in \{32, 64\} < M_{\text{ativos}}$), a seleção dos $M_{\text{ctx}}$ IDs participantes é **estática e determinada offline em $\mathcal{D}_{\text{train}}$** por maior correlação/informação mútua com o ID-alvo (ou cobertura estratificada por frequência), evitando expulsão dinâmica de sinais lentos. *(O anel FIFO-16 permanece apenas como ablação).*
+2. **Causalidade Explícita, Expiração por Idade Máxima ($T_{\max}$) e *Fallback* sem Contexto Válido:**
+   * Na Fase A para `(seq_t, t_now)`, cada slot $m$ é lido do seu *SPSC Triple Buffer* individual e **só participa da atenção se satisfizer simultaneamente**:
      $$\text{active}(m) = 1 \;\land\; \text{slot}_m.\text{frame\_seq} < \text{seq}_t \;\land\; 0 \le \Delta \tau_{t,m} \le T_{\max}(m)$$
-     onde $\Delta \tau_{t,m} = t_{\text{now}} - \text{slot}_m.\text{ts\_ns}$ e $T_{\max}(m) = \min\big(T_{\text{cap}},\; \kappa \cdot \mu_{\Delta t, m}\big)$ (ex.: $\kappa = 5$, $T_{\text{cap}} = 500\,\text{ms}$). Slots que violem essa condição recebem $e_{t,m}^{(h)} = -\infty$ antes do `softmax`, impedindo que IDs silenciosos há segundos contaminem a atenção.
-   * **Viés contínuo de idade relativa nos logits válidos:**
+     com $T_{\max}(m) = \min\big(T_{\text{cap}},\; \kappa \cdot \mu_{\Delta t, m}\big)$ (ex.: $\kappa = 5$, $T_{\text{cap}} = 500\,\text{ms}$). Slots inválidos recebem $e_{t,m}^{(h)} = -\infty$ antes do `softmax`.
+   * ***Fallback* determinístico quando nenhum slot é válido (`valid_count == 0`, ex.: *cold-start* ou silêncio prolongado):** o `softmax` **não é executado** (evitando `NaN` / indeterminação numérica `0/0`); sinaliza-se `L3_available = 0` e a decisão recai exclusivamente sobre os níveis inferiores (`Nível 0 + Nível 1/2`), sem gerar anomalia espúria.
+   * **Viés contínuo de idade relativa nos logits válidos (`valid_count > 0`):**
      $$e_{t,m}^{(h)} = \frac{\langle q_t^{(h)}, k_m^{(h)} \rangle}{\sqrt{d_h}} - \gamma_h \log\!\left(1 + \frac{\Delta \tau_{t,m}}{\tau_0}\right), \qquad \alpha_{t,m}^{(h)} = \text{softmax}_m\!\big(e_{t,m}^{(h)}\big)$$
 3. **Orçamento Completo de Memória e Custo Computacional por Tamanho de Contexto (`d = 16, H = 2`):**
 
-| Configuração ($M_{\text{ctx}}$) | Tabela Base (`K,V` + `ts_ns` + `frame_seq` + metadados) | Com *Triple Buffering* (3×) | Pesos do Modelo (`Emb`, `W_Q/K/V`, MLP) | Operações na Fase A (MACs + não-lineares) |
+| Configuração ($M_{\text{ctx}}$) | Tabela Base (`K,V` + `ts_ns` + `frame_seq` + metadados) | Com *Triple Buffering* (3×; `K,V` recomputados, sem 4ª cópia) | Pesos do Modelo (`Emb`, `W_Q/K/V`, MLP) | Operações na Fase A (MACs + não-lineares) |
 | :--- | :---: | :---: | :---: | :--- |
 | **$M_{\text{ctx}} = 32$** | `~4,8 KB` (`float32`) | `~14,6 KB` (`float32`) / `~7,7 KB` (`int16`) | `~2,5–4,0 KB` | **`~1.600–1.950` MACs** + `64` ops `log`/`exp` (ou LUT) |
 | **$M_{\text{ctx}} = 64$** | `~9,5 KB` (`float32`) | `~29,2 KB` (`float32`) / `~15,4 KB` (`int16`) | `~2,5–4,0 KB` | **`~2.640–2.980` MACs** + `128` ops `log`/`exp` (ou LUT) |
+| **$M_{\text{max}} = 128$** (tabela completa) | `~19,5 KB` (`float32`) | `~58,4 KB` (`float32`) / `~30,8 KB` (`int16`) | `~2,5–4,0 KB` | Escala linearmente se $M_{\text{ctx}} = M_{\text{ativos}} \approx 85$ (`~3,5–3,8k` MACs) |
 
 ---
 
-## 5. Sincronização Concorrente Livre de *Data Race* em ISO C11
+## 5. Sincronização Concorrente Livre de *Data Race* em ISO C11 (Invariante de Escritor Único)
 
 No modelo de memória **ISO C11 (`ISO/IEC 9899:2011 §5.1.2.4`)**, um *Seqlock* ingênuo que lê campos não atômicos (`float`, `uint64_t`) concorrentemente com um escritor constitui formalmente uma *data race* (**Comportamento Indefinido — UB**), mesmo que o leitor descarte o resultado ao detectar alteração em `seq_ver` (Boehm, 2012).
 
-Para eliminar qualquer UB em C11 preservando determinismo no caminho crítico (padrão SPSC: 1 escritor na Fase C, 1 leitor nas Fases A/B), a `v2.0` adota dois mecanismos estritamente conformes ao padrão C11:
+### 5.1 Invariante Arquitetural de Escritor Único (Topologia em 3 *Threads* SPSC)
+Para garantir formalmente a hipótese **SPSC (1 Produtor / 1 Consumidor)** tanto nos *Triple Buffers* quanto nos *Seqlocks* atômicos da `Cache 2` — sem jamais permitir escrita simultânea de duas *threads* sobre o mesmo estado:
+* **`Thread 1` (Caminho Crítico em Tempo Real — Somente Leitura):** executa as Fases A, B1 e B2 lendo exclusivamente `CanIdTripleBuf`, `PerIdKvTripleSlot` e `Cache2_*`. Nunca muta estado compartilhado; ao concluir o quadro, publica eventos (`DIRECT_ALLOW`, `SOFT_SUSPECT`, `SUFFIX_DIVERGENCE`) em um anel SPSC para a `Thread 2`.
+* **`Thread 2` (*State Manager* — Escritor Único Exclusivo):** drena os eventos da `Thread 1` e os vereditos retornados pela `Thread 3`, detém a **cópia autoritativa privada** (`authoritative_state[M_ids]`), aplica a regra `seq > last_committed_seq`, gerencia `pending_s2_count` e a quarentena `PENDING_SUFFIX_AUDIT`, e é a **única *thread* que escreve** em `CanIdTripleBuf`, `PerIdKvTripleSlot` e `Cache2_*`.
+* **`Thread 3` (`Worker_Stage2` — Inferência Pura *Stateless*):** consome quadros de 8 bytes da fila limitada $Q_{\max}$ alimentada pela `Thread 2`, executa a inferência pesada (`iForest_9F`) sem tocar caches/estados globais e devolve o veredito `(frame_seq, verdict, s2_score)` via anel SPSC para a `Thread 2`.
 
-### 5.1 *SPSC Triple Buffering* (Estritamente *Wait-Free* $\mathcal{O}(1)$) para Estado Temporal e `PerIdKVCache`
-Cada ID (e cada slot do Nível 3) possui 3 buffers imutáveis durante leitura (`buf[3]`), coordenados por um único byte `_Atomic uint8_t ready_idx` (verificado em compilação via `_Static_assert(ATOMIC_CHAR_LOCK_FREE == 2, ...)`):
-* **Invariante:** Os índices `{write_idx, ready_idx & 0x03, read_idx}` formam sempre uma permutação disjunta de `{0, 1, 2}` — leitor e escritor **nunca** acessam o mesmo buffer simultaneamente, permitindo leituras e escritas em campos comuns sem *data race*!
-* **Escritor (Fase C):** escreve em `buf[write_idx]` e publica com `prev = atomic_exchange_explicit(&ready_idx, write_idx | 0x80u, memory_order_acq_rel); write_idx = prev & 0x03u;`.
-* **Leitor (Fase A/B):** se `atomic_load_explicit(&ready_idx, memory_order_relaxed) & 0x80u`, troca com `got = atomic_exchange_explicit(&ready_idx, read_idx, memory_order_acq_rel); read_idx = got & 0x03u;` e lê `buf[read_idx]` diretamente — **0 retentativas, 0 bloqueios, estritamente *wait-free* $\mathcal{O}(1)$ em qualquer arquitetura**.
+### 5.2 *SPSC Triple Buffering* ($\mathcal{O}(1)$ sem Laço de Retentativa, *Lock-Free* em C11)
+Cada ID possui `1` cópia autoritativa privada na `Thread 2` (`authoritative_state[slot]`) mais `3` buffers de transporte (`buf[3]`), coordenados por `_Atomic uint8_t ready_idx` com `_Static_assert(ATOMIC_CHAR_LOCK_FREE == 2, ...)`:
+* **Distinção rigorosa (`lock-free` vs. `wait-free`):** `ATOMIC_CHAR_LOCK_FREE == 2` garante pelo padrão ISO C11 que as operações atômicas são **sempre *lock-free*** (não *wait-free* em todas as arquiteturas, já que instruções LL/SC em ARMv7/v8.0 podem repetir internamente sob contenção; o progresso *wait-free* estrito só se aplica a plataformas com troca atômica em instrução única como `x86-64 XCHG` ou `ARMv8.1+ LSE SWP`). No plano algorítmico, porém, o leitor executa em **complexidade $\mathcal{O}(1)$ sem laços de retentativa**.
+* **Estado incremental preservado pelo produtor:** A `Thread 2` atualiza `authoritative_state[slot]` incrementalmente (`EMA`, `last_payload`, `AR`, `dt_mean`), copia o snapshot completo via `memcpy` para `buf[write_idx]` e publica com `prev = atomic_exchange_explicit(&ready_idx, write_idx | 0x80u, memory_order_acq_rel); write_idx = prev & 0x03u;` — evitando que o buffer antigo devolvido pelo consumidor corrompa o estado incremental.
+* **Leitor (`Thread 1`):** se `atomic_load_explicit(&ready_idx, memory_order_relaxed) & 0x80u`, troca com `got = atomic_exchange_explicit(&ready_idx, read_idx, memory_order_acq_rel); read_idx = got & 0x03u;` e lê `buf[read_idx]` com acessos comuns sem *data race*.
 
-### 5.2 *Seqlock* C11 sobre Palavras Atômicas (Boehm, 2012) para *Slots* Compactos da `Cache 2`
-Para tabelas maiores (`256`–`2048` *slots* em `Cache2_ALLOW`, `Cache2_BLOCK_PREFIX` e `Cache2_BLOCK_FULL`), onde triplicar a memória prejudicaria a localidade de cache, cada *slot* armazena seu conteúdo empacotado em um array `_Atomic uint32_t words[W]` com `_Static_assert(ATOMIC_INT_LOCK_FREE == 2, ...)`:
-* **Escritor:** grava `seq_ver` ímpar (`relaxed`) + `atomic_thread_fence(memory_order_release)`, grava cada `words[j]` com `atomic_store_explicit(..., memory_order_relaxed)` e conclui com `atomic_store_explicit(&seq_ver, v + 2, memory_order_release)`.
-* **Leitor:** lê `v1 = atomic_load_explicit(&seq_ver, memory_order_acquire)` (se ímpar, até 2 tentativas); copia `words[j]` com `atomic_load_explicit(..., memory_order_relaxed)`; executa `atomic_thread_fence(memory_order_acquire)`; relê `v2 = atomic_load_explicit(&seq_ver, memory_order_relaxed)`; aceita o snapshot somente se `v1 == v2`, aplicando *miss* determinístico seguro caso haja contenção. Como todos os acessos concorrentes aos dados são atômicos C11, **não existe *data race* nem UB**.
+### 5.3 *Seqlock* C11 sobre Palavras Atômicas (Boehm, 2012) para *Slots* Compactos da `Cache 2`
+Para `Cache2_ALLOW`, `Cache2_BLOCK_PREFIX` e `Cache2_BLOCK_FULL` (`256`–`2048` *slots*), onde a `Thread 2` é escritora única, cada *slot* empacota seu conteúdo (incluindo a **chave completa de 75 bits** em `Cache2_BLOCK_FULL`) em `_Atomic uint32_t words[W]` com `_Static_assert(ATOMIC_INT_LOCK_FREE == 2, ...)`:
+* **Escritor (`Thread 2`):** grava `seq_ver` ímpar (`relaxed`) + `atomic_thread_fence(memory_order_release)`, grava cada `words[j]` com `atomic_store_explicit(..., memory_order_relaxed)` e conclui com `atomic_store_explicit(&seq_ver, v + 2, memory_order_release)`.
+* **Leitor (`Thread 1`):** lê `v1 = atomic_load_explicit(&seq_ver, memory_order_acquire)` (se ímpar, até 2 tentativas); copia `words[j]` com `atomic_load_explicit(..., memory_order_relaxed)`; executa `atomic_thread_fence(memory_order_acquire)`; relê `v2 = atomic_load_explicit(&seq_ver, memory_order_relaxed)`; aceita o snapshot somente se `v1 == v2`, aplicando *miss* determinístico seguro caso haja contenção. Todos os acessos concorrentes aos dados são atômicos C11, eliminando *data race*/UB.
 
 ```c
 #include <stdatomic.h>
 #include <stdint.h>
 
-_Static_assert(ATOMIC_CHAR_LOCK_FREE == 2, "Wait-free atomic uint8_t required");
-_Static_assert(ATOMIC_INT_LOCK_FREE  == 2, "Lock-free atomic uint32_t required");
+_Static_assert(ATOMIC_CHAR_LOCK_FREE == 2, "Lock-free C11 atomic uint8_t required");
+_Static_assert(ATOMIC_INT_LOCK_FREE  == 2, "Lock-free C11 atomic uint32_t required");
 
-// Estado Temporal por CAN ID (acessado exclusivamente via SPSC Triple Buffer)
+// Estado Temporal por CAN ID (cópia autoritativa na Thread 2 + 3 buffers SPSC)
 typedef struct {
     uint64_t last_committed_seq; // rejeita updates assíncronos fora de ordem
     uint64_t last_valid_ns;
@@ -200,23 +209,23 @@ typedef struct {
     uint16_t ema_q8[5];
     float    pred_next[5];       // Nível 2 (AR k=4 / MLP)
     uint16_t warmup_count;
-    uint16_t pending_s2_count;   // contador exato de quadros pendentes no Estágio 2
+    uint16_t pending_s2_count;   // telemetria de tarefas em voo (não multiplica tolerância)
 } CanIdTemporalState;
 
 typedef struct {
     CanIdTemporalState buf[3];
     _Atomic uint8_t    ready_idx; // bits [1:0] = índice publicado; bit 7 = NEW_DATA
-    uint8_t            write_idx; // exclusivo do escritor
-    uint8_t            read_idx;  // exclusivo do leitor
+    uint8_t            write_idx; // exclusivo da Thread 2 (escritor único)
+    uint8_t            read_idx;  // exclusivo da Thread 1 (leitor único)
 } CanIdTripleBuf;
 
-// Slot da Cache 2 compatível com ISO C11 (Seqlock sobre palavras atômicas de 32 bits)
+// Slot da Cache2_BLOCK_FULL compatível com ISO C11 (chave exata de 75 bits: 11b ID + 64b payload)
 typedef struct {
-    _Atomic uint32_t seq_ver;    // par = estável, ímpar = escrita em curso
-    _Atomic uint32_t words[7];   // empacota key_prefix/key_full, expires_ns, suffix_u24, flags
-} Cache2AtomicSlot;
+    _Atomic uint32_t seq_ver;    // par = estável, ímpar = escrita em curso (escritor único: Thread 2)
+    _Atomic uint32_t words[7];   // [0..1]=payload_u64, [2]=(can_id<<16)|uses_left, [3..4]=expires_ns, [5]=flags/ref, [6]=hash_tag
+} Cache2FullAtomicSlot;
 
-// Slot individual da Tabela KV-Cache Cross-ID (Nível 3, M_ctx <= 64) via Triple Buffer
+// Slot individual da Tabela KV-Cache Cross-ID (Nível 3, M_max = 128) via Triple Buffer
 typedef struct {
     uint64_t frame_seq;          // verificado contra frame_seq < seq_t (causalidade)
     uint64_t ts_ns;              // verificado contra (t_now - ts_ns) <= T_max_age
