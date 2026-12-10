@@ -389,11 +389,17 @@ def inject_suffix_only_attack(
     n_bursts: int = 5,
     burst_len: int = 20,
     suffix_xor_mask: Tuple[int, int, int] = (0x5A, 0xA5, 0xFF),
+    preserve_live_prefix: bool = False,
 ) -> CanTrace:
-    """Create a controlled suffix-only tampering trace (preserves benign D0..D4, mutates D5..D7).
+    """Create a controlled suffix tampering trace mutating D5..D7.
 
-    Used to verify `Cache2_ALLOW` suffix audit, `PENDING_SUFFIX_AUDIT` quarantine, and
-    `Cache2_BLOCK_FULL` post-D7 pre-EOF prevention without blocking legitimate prefixes.
+    Two explicit modes:
+      - `preserve_live_prefix=False` (`suffix_tamper_recurring_75b`): repeats the anchor's benign
+        prefix + tampered suffix across the burst (tests exact 75-bit recurrence via `Cache2_ALLOW`
+        + `Cache2_BLOCK_FULL`).
+      - `preserve_live_prefix=True` (`suffix_tamper_live_prefix`): mutates ONLY D5..D7 of each
+        live frame while preserving its original live D0..D4 (exposes the N=5 informational limit
+        when prefixes vary every frame).
     """
     assert len(benign_trace) > 0
     if target_can_id is None:
@@ -411,7 +417,6 @@ def inject_suffix_only_attack(
     if len(id_pos) < n_bursts * burst_len + 20:
         raise ValueError(f"Not enough frames for target_can_id=0x{target_can_id:03X}")
 
-    # Space bursts evenly across the trace, mutating D5..D7 deterministically on identical prefix
     ep_id = int(np.max(grp)) if len(grp) > 0 else 0
     stride = len(id_pos) // (n_bursts + 1)
     mask = np.array(suffix_xor_mask, dtype=np.uint8)
@@ -424,13 +429,17 @@ def inject_suffix_only_attack(
         anchor_bad_suffix = np.bitwise_xor(pay[anchor_idx, 5:8], mask)
         for j in range(burst_len):
             idx = int(id_pos[start_k + j])
-            pay[idx, :5] = anchor_prefix
-            pay[idx, 5:8] = anchor_bad_suffix
+            if preserve_live_prefix:
+                pay[idx, 5:8] = np.bitwise_xor(pay[idx, 5:8], mask)
+            else:
+                pay[idx, :5] = anchor_prefix
+                pay[idx, 5:8] = anchor_bad_suffix
             lbl[idx] = 1
             grp[idx] = ep_id
 
+    tag = "suffix_live_prefix" if preserve_live_prefix else "suffix_recurring_75b"
     return CanTrace(
-        name=f"{benign_trace.name}_suffix_tamper_0x{target_can_id:03X}",
+        name=f"{benign_trace.name}_{tag}_0x{target_can_id:03X}",
         ts_ns=ts,
         can_id=cid,
         payload=pay,
@@ -518,12 +527,15 @@ def inject_in_range_step_attack(
         ep_id += 1
         start_k = (b + 1) * stride
         live_val = int(pay[int(id_pos[start_k]), target_byte])
-        # Pick authentic historical payload from train_cal with maximally distant target_byte
-        best_ref_idx = int(np.argmax(np.abs(ref_col - live_val)))
-        spoof_payload = ref_pay[best_ref_idx].copy()
+        # Pick authentic historical target_byte value from train_cal maximally distant
+        # in circular distance (if wrapping) and strictly in [min_b, max_b], mutating ONLY
+        # target_byte while preserving all other 7 live bytes intact!
+        circ_d = np.minimum(np.abs(ref_col - live_val), 256 - np.abs(ref_col - live_val))
+        best_ref_idx = int(np.argmax(circ_d))
+        spoof_val = np.uint8(ref_pay[best_ref_idx, target_byte])
         for j in range(burst_len):
             idx = int(id_pos[start_k + j])
-            pay[idx] = spoof_payload
+            pay[idx, target_byte] = spoof_val
             lbl[idx] = 1
             grp[idx] = ep_id
 

@@ -175,8 +175,11 @@ class SimulationMetricsV2:
     attack_blocked_d7: int
     attack_dropped_bus_off: int
 
-    # Benign disruption (end-to-end)
+    # Benign disruption (explicitly separating 1st-attempt disruption vs. permanent loss)
     e2e_benign_disruption_rate_global: float
+    first_attempt_benign_disruption_rate: float
+    permanent_benign_loss_frames: int
+    permanent_benign_loss_rate: float
     worst_can_id_benign_disruption_rate: float
     worst_can_id: Optional[str]
     benign_blocked_d4: int
@@ -552,6 +555,11 @@ def run_can_simulation_v2(
         attack_blocked_d7=atk_blocked_d7,
         attack_dropped_bus_off=atk_dropped_bo,
         e2e_benign_disruption_rate_global=round(e2e_benign_global, 6),
+        first_attempt_benign_disruption_rate=round(e2e_benign_global, 6),
+        permanent_benign_loss_frames=max(0, total_benign - benign_delivered),
+        permanent_benign_loss_rate=round(
+            max(0, total_benign - benign_delivered) / float(total_benign), 6
+        ) if total_benign > 0 else 0.0,
         worst_can_id_benign_disruption_rate=round(worst_rate, 6),
         worst_can_id=worst_cid_str,
         benign_blocked_d4=benign_blocked_d4,

@@ -51,16 +51,38 @@ static void *alloc_aligned64(size_t bytes) {
  * Boehm C11 Atomic-Word Seqlock Primitives (Zero Data Race / Zero UB)
  * ============================================================================ */
 
-static inline void seqlock_write_slot(IpsAtomicSlot32 *slot, const uint32_t w[7]) {
+/* Write slot words + generation-tagged uses_rem + ref_bit strictly INSIDE odd seq_ver window!
+ * Packing `(gen16 << 16) | uses_left` into `_Atomic uint32_t uses_rem` guarantees that Thread 1
+ * can NEVER consume a quota belonging to a newer slot generation. */
+static inline void seqlock_write_slot_with_quota(
+    IpsAtomicSlot32  *slot,
+    _Atomic uint32_t *uses_cell,
+    _Atomic uint8_t  *ref_cell,
+    const uint32_t    w[7],
+    uint16_t          uses_left,
+    uint8_t           ref_val
+) {
     uint32_t v = atomic_load_explicit(&slot->seq_ver, memory_order_relaxed);
+    uint32_t v_even_next = v + 2u;
+    uint16_t gen16 = (uint16_t)((v_even_next >> 1) & 0xFFFFu);
     atomic_store_explicit(&slot->seq_ver, v + 1u, memory_order_release);
     for (size_t j = 0; j < 7u; j++) {
         atomic_store_explicit(&slot->words[j], w[j], memory_order_release);
     }
-    atomic_store_explicit(&slot->seq_ver, v + 2u, memory_order_release);
+    atomic_store_explicit(
+        uses_cell,
+        (((uint32_t)gen16) << 16) | (uint32_t)uses_left,
+        memory_order_release
+    );
+    atomic_store_explicit(ref_cell, ref_val, memory_order_relaxed);
+    atomic_store_explicit(&slot->seq_ver, v_even_next, memory_order_release);
 }
 
-static inline int seqlock_read_slot(const IpsAtomicSlot32 *slot, uint32_t out_w[7]) {
+static inline int seqlock_read_slot(
+    const IpsAtomicSlot32 *slot,
+    uint32_t               out_w[7],
+    uint16_t              *out_gen16
+) {
     for (int attempt = 0; attempt < 2; attempt++) {
         uint32_t v1 = atomic_load_explicit(&slot->seq_ver, memory_order_acquire);
         if (v1 & 1u) {
@@ -71,6 +93,7 @@ static inline int seqlock_read_slot(const IpsAtomicSlot32 *slot, uint32_t out_w[
         }
         uint32_t v2 = atomic_load_explicit(&slot->seq_ver, memory_order_acquire);
         if (v1 == v2) {
+            *out_gen16 = (uint16_t)((v1 >> 1) & 0xFFFFu);
             return 1;
         }
     }
@@ -331,18 +354,34 @@ size_t ips_c11_memory_bytes(const IpsC11State *st) {
  * Thread 1 Lookups (Read-Only, Lock-Free Atomic-Word Seqlock)
  * ============================================================================ */
 
-/* Lock-free atomic quota decrement: returns 1 + remaining uses if quota > 0, else 0 (exhausted). */
-static inline int consume_slot_use(_Atomic uint32_t *uses_cell, uint16_t *out_rem) {
+/* Generation-bound lock-free atomic quota decrement:
+ *   returns  1 if generation matches AND quota > 0 (atomically decremented),
+ *   returns  0 if generation matches AND quota == 0 (exhausted),
+ *   returns -1 if generation diverged (concurrent replacement -> reader MUST NOT consume & flags contended!). */
+static inline int consume_slot_use_gen(
+    _Atomic uint32_t *uses_cell,
+    uint16_t          expected_gen16,
+    uint16_t         *out_rem
+) {
     uint32_t cur = atomic_load_explicit(uses_cell, memory_order_acquire);
-    while (cur > 0u) {
+    for (;;) {
+        uint16_t cur_gen = (uint16_t)(cur >> 16);
+        if (cur_gen != expected_gen16) {
+            *out_rem = 0u;
+            return -1; /* Generation mismatch: slot concurrently replaced! */
+        }
+        uint16_t cur_u = (uint16_t)(cur & 0xFFFFu);
+        if (cur_u == 0u) {
+            *out_rem = 0u;
+            return 0; /* Exhausted */
+        }
+        uint32_t next_v = (((uint32_t)expected_gen16) << 16) | (uint32_t)(cur_u - 1u);
         if (atomic_compare_exchange_weak_explicit(
-                uses_cell, &cur, cur - 1u, memory_order_acq_rel, memory_order_acquire)) {
-            *out_rem = (uint16_t)((cur - 1u) > 0xFFFFu ? 0xFFFFu : (cur - 1u));
+                uses_cell, &cur, next_v, memory_order_acq_rel, memory_order_acquire)) {
+            *out_rem = (uint16_t)(cur_u - 1u);
             return 1;
         }
     }
-    *out_rem = 0u;
-    return 0;
 }
 
 static IpsLookupResult lookup_prefix_table(
@@ -361,8 +400,9 @@ static IpsLookupResult lookup_prefix_table(
     const IpsAtomicSlot32 *base = tbl->slots + base_idx;
 
     uint32_t w[7];
+    uint16_t gen16 = 0u;
     for (uint32_t way = 0; way < IPS_CACHE_WAYS; way++) {
-        if (!seqlock_read_slot(&base[way], w)) {
+        if (!seqlock_read_slot(&base[way], w, &gen16)) {
             res.contended = 1u;
             continue;
         }
@@ -375,12 +415,21 @@ static IpsLookupResult lookup_prefix_table(
         size_t sidx = base_idx + (size_t)way;
         uint16_t rem_u = 0u;
         if (consume_use) {
-            if (!consume_slot_use(&tbl->uses_rem[sidx], &rem_u)) {
+            int cr = consume_slot_use_gen(&tbl->uses_rem[sidx], gen16, &rem_u);
+            if (cr < 0) {
+                res.contended = 1u;
+                continue; /* Replaced concurrently: never consume newer entry's quota! */
+            }
+            if (cr == 0) {
                 continue; /* Exhausted uses_left quota */
             }
         } else {
-            uint32_t cur_u = atomic_load_explicit(&tbl->uses_rem[sidx], memory_order_acquire);
-            rem_u = (uint16_t)(cur_u > 0xFFFFu ? 0xFFFFu : cur_u);
+            uint32_t cur_v = atomic_load_explicit(&tbl->uses_rem[sidx], memory_order_acquire);
+            if ((uint16_t)(cur_v >> 16) != gen16) {
+                res.contended = 1u;
+                continue;
+            }
+            rem_u = (uint16_t)(cur_v & 0xFFFFu);
         }
 
         /* Mark Clock second-chance bit atomically (zero data race in ISO C11) */
@@ -441,8 +490,9 @@ IpsLookupResult ips_c11_lookup_block_full(
     const IpsAtomicSlot32 *base = st->cache2_block_full.slots + base_idx;
 
     uint32_t w[7];
+    uint16_t gen16 = 0u;
     for (uint32_t way = 0; way < IPS_CACHE_WAYS; way++) {
-        if (!seqlock_read_slot(&base[way], w)) {
+        if (!seqlock_read_slot(&base[way], w, &gen16)) {
             res.contended = 1u;
             continue;
         }
@@ -459,7 +509,12 @@ IpsLookupResult ips_c11_lookup_block_full(
 
         size_t sidx = base_idx + (size_t)way;
         uint16_t rem_u = 0u;
-        if (!consume_slot_use(&st->cache2_block_full.uses_rem[sidx], &rem_u)) {
+        int cr = consume_slot_use_gen(&st->cache2_block_full.uses_rem[sidx], gen16, &rem_u);
+        if (cr < 0) {
+            res.contended = 1u;
+            continue;
+        }
+        if (cr == 0) {
             continue; /* Exhausted uses_left quota */
         }
 
@@ -584,6 +639,39 @@ void ips_c11_test_set_slot_contended(
     }
 }
 
+void ips_c11_test_bump_uses_generation(
+    IpsC11State  *st,
+    int32_t       table_kind,
+    uint16_t      can_id,
+    const uint8_t d8[8]
+) {
+    IpsCacheTable *tbl = NULL;
+    uint32_t set_idx = 0u;
+    if (table_kind == 0) {
+        tbl = &st->cache2_allow;
+        set_idx = hash_prefix51_set(ips_pack_prefix51(can_id, d8), tbl->set_mask);
+    } else if (table_kind == 1) {
+        tbl = &st->cache2_block_prefix;
+        set_idx = hash_prefix51_set(ips_pack_prefix51(can_id, d8), tbl->set_mask);
+    } else if (table_kind == 2) {
+        tbl = &st->cache2_block_full;
+        set_idx = hash_full75_set((uint16_t)(can_id & 0x7FFu), ips_pack_payload64(d8), tbl->set_mask);
+    } else {
+        tbl = &st->cache1_quarantine;
+        set_idx = hash_prefix51_set(ips_pack_prefix51(can_id, d8), tbl->set_mask);
+    }
+    size_t base_idx = (size_t)set_idx * IPS_CACHE_WAYS;
+    for (uint32_t way = 0; way < IPS_CACHE_WAYS; way++) {
+        uint32_t cur = atomic_load_explicit(&tbl->uses_rem[base_idx + way], memory_order_acquire);
+        uint16_t new_gen = (uint16_t)(((cur >> 16) + 1u) & 0xFFFFu);
+        atomic_store_explicit(
+            &tbl->uses_rem[base_idx + way],
+            (((uint32_t)new_gen) << 16) | (cur & 0xFFFFu),
+            memory_order_release
+        );
+    }
+}
+
 /* ============================================================================
  * Thread 2 Sole-Writer Operations (4-Way Clock Eviction + Authoritative State)
  * ============================================================================ */
@@ -616,11 +704,11 @@ static void insert_prefix_table(
         }
         uint8_t valid = unpack_prefix_valid(cur_w);
         uint64_t exp = unpack_u64_pair(cur_w[3], cur_w[4]);
-        uint32_t u_rem = atomic_load_explicit(&tbl->uses_rem[base_idx + way], memory_order_relaxed);
+        uint16_t u_rem = (uint16_t)(atomic_load_explicit(&tbl->uses_rem[base_idx + way], memory_order_relaxed) & 0xFFFFu);
         if (valid && unpack_prefix_key51(cur_w) == key51) {
-            atomic_store_explicit(&tbl->uses_rem[base_idx + way], (uint32_t)uses_left, memory_order_release);
-            atomic_store_explicit(&tbl->ref_bits[base_idx + way], 1u, memory_order_relaxed);
-            seqlock_write_slot(&base[way], new_w);
+            seqlock_write_slot_with_quota(
+                &base[way], &tbl->uses_rem[base_idx + way], &tbl->ref_bits[base_idx + way], new_w, uses_left, 1u
+            );
             return;
         }
         if ((!valid || now_ns > exp || u_rem == 0u) && free_way < 0) {
@@ -630,9 +718,7 @@ static void insert_prefix_table(
 
     if (free_way >= 0) {
         size_t sidx = base_idx + (size_t)free_way;
-        atomic_store_explicit(&tbl->uses_rem[sidx], (uint32_t)uses_left, memory_order_release);
-        atomic_store_explicit(&tbl->ref_bits[sidx], 1u, memory_order_relaxed);
-        seqlock_write_slot(&base[free_way], new_w);
+        seqlock_write_slot_with_quota(&base[free_way], &tbl->uses_rem[sidx], &tbl->ref_bits[sidx], new_w, uses_left, 1u);
         return;
     }
 
@@ -642,9 +728,7 @@ static void insert_prefix_table(
         size_t sidx = base_idx + (size_t)hand;
         uint8_t ref = atomic_load_explicit(&tbl->ref_bits[sidx], memory_order_relaxed);
         if (!ref || step == IPS_CACHE_WAYS) {
-            atomic_store_explicit(&tbl->uses_rem[sidx], (uint32_t)uses_left, memory_order_release);
-            atomic_store_explicit(&tbl->ref_bits[sidx], 1u, memory_order_relaxed);
-            seqlock_write_slot(&base[hand], new_w);
+            seqlock_write_slot_with_quota(&base[hand], &tbl->uses_rem[sidx], &tbl->ref_bits[sidx], new_w, uses_left, 1u);
             tbl->clock_hands[set_idx] = (uint8_t)((hand + 1u) & 0x03u);
             return;
         }
@@ -667,9 +751,9 @@ static void revoke_prefix_table(IpsCacheTable *tbl, uint16_t can_id, const uint8
             cur_w[j] = atomic_load_explicit(&base[way].words[j], memory_order_relaxed);
         }
         if (unpack_prefix_valid(cur_w) && unpack_prefix_key51(cur_w) == key51) {
-            atomic_store_explicit(&tbl->uses_rem[base_idx + way], 0u, memory_order_release);
-            atomic_store_explicit(&tbl->ref_bits[base_idx + way], 0u, memory_order_relaxed);
-            seqlock_write_slot(&base[way], zero_w);
+            seqlock_write_slot_with_quota(
+                &base[way], &tbl->uses_rem[base_idx + way], &tbl->ref_bits[base_idx + way], zero_w, 0u, 0u
+            );
         }
     }
 }
@@ -736,11 +820,11 @@ void ips_c11_t2_insert_block_full(
         uint16_t slot_id = (uint16_t)(cur_w[2] & 0x7FFu);
         uint64_t slot_pay = unpack_u64_pair(cur_w[0], cur_w[1]);
         uint64_t exp = unpack_u64_pair(cur_w[3], cur_w[4]);
-        uint32_t u_rem = atomic_load_explicit(&tbl->uses_rem[base_idx + way], memory_order_relaxed);
+        uint16_t u_rem = (uint16_t)(atomic_load_explicit(&tbl->uses_rem[base_idx + way], memory_order_relaxed) & 0xFFFFu);
         if (valid && slot_id == id11 && slot_pay == pay64) {
-            atomic_store_explicit(&tbl->uses_rem[base_idx + way], (uint32_t)uses_left, memory_order_release);
-            atomic_store_explicit(&tbl->ref_bits[base_idx + way], 1u, memory_order_relaxed);
-            seqlock_write_slot(&base[way], new_w);
+            seqlock_write_slot_with_quota(
+                &base[way], &tbl->uses_rem[base_idx + way], &tbl->ref_bits[base_idx + way], new_w, uses_left, 1u
+            );
             st->block_full_inserts++;
             return;
         }
@@ -751,9 +835,7 @@ void ips_c11_t2_insert_block_full(
 
     if (free_way >= 0) {
         size_t sidx = base_idx + (size_t)free_way;
-        atomic_store_explicit(&tbl->uses_rem[sidx], (uint32_t)uses_left, memory_order_release);
-        atomic_store_explicit(&tbl->ref_bits[sidx], 1u, memory_order_relaxed);
-        seqlock_write_slot(&base[free_way], new_w);
+        seqlock_write_slot_with_quota(&base[free_way], &tbl->uses_rem[sidx], &tbl->ref_bits[sidx], new_w, uses_left, 1u);
         st->block_full_inserts++;
         return;
     }
@@ -763,9 +845,7 @@ void ips_c11_t2_insert_block_full(
         size_t sidx = base_idx + (size_t)hand;
         uint8_t ref = atomic_load_explicit(&tbl->ref_bits[sidx], memory_order_relaxed);
         if (!ref || step == IPS_CACHE_WAYS) {
-            atomic_store_explicit(&tbl->uses_rem[sidx], (uint32_t)uses_left, memory_order_release);
-            atomic_store_explicit(&tbl->ref_bits[sidx], 1u, memory_order_relaxed);
-            seqlock_write_slot(&base[hand], new_w);
+            seqlock_write_slot_with_quota(&base[hand], &tbl->uses_rem[sidx], &tbl->ref_bits[sidx], new_w, uses_left, 1u);
             tbl->clock_hands[set_idx] = (uint8_t)((hand + 1u) & 0x03u);
             st->block_full_inserts++;
             return;
@@ -789,6 +869,49 @@ void ips_c11_t2_set_quarantine(
 
 void ips_c11_t2_clear_quarantine(IpsC11State *st, uint16_t can_id, const uint8_t d5[5]) {
     revoke_prefix_table(&st->cache1_quarantine, can_id, d5);
+}
+
+uint32_t ips_c11_t2_pending_prefix_inc(IpsC11State *st, uint16_t can_id, const uint8_t d5[5]) {
+    uint64_t k = ips_pack_prefix51(can_id, d5);
+    T2PendingPrefixTable *t = &st->t2_pending_prefix;
+    uint32_t start = (uint32_t)(splitmix64(k) & (IPS_T2_PENDING_PREFIX_CAP - 1u));
+    int first_empty = -1;
+    for (uint32_t p = 0; p < IPS_T2_PENDING_PREFIX_CAP; p++) {
+        uint32_t idx = (start + p) & (IPS_T2_PENDING_PREFIX_CAP - 1u);
+        if (t->count[idx] > 0u && t->key_prefix51[idx] == k) {
+            if (t->count[idx] < 0xFFFFu) t->count[idx]++;
+            return (uint32_t)t->count[idx];
+        }
+        if (t->count[idx] == 0u && first_empty < 0) {
+            first_empty = (int)idx;
+        }
+    }
+    if (first_empty >= 0) {
+        t->key_prefix51[first_empty] = k;
+        t->count[first_empty] = 1u;
+        return 1u;
+    }
+    return 1u;
+}
+
+uint32_t ips_c11_t2_pending_prefix_dec_and_clear(IpsC11State *st, uint16_t can_id, const uint8_t d5[5]) {
+    uint64_t k = ips_pack_prefix51(can_id, d5);
+    T2PendingPrefixTable *t = &st->t2_pending_prefix;
+    uint32_t start = (uint32_t)(splitmix64(k) & (IPS_T2_PENDING_PREFIX_CAP - 1u));
+    for (uint32_t p = 0; p < IPS_T2_PENDING_PREFIX_CAP; p++) {
+        uint32_t idx = (start + p) & (IPS_T2_PENDING_PREFIX_CAP - 1u);
+        if (t->count[idx] > 0u && t->key_prefix51[idx] == k) {
+            t->count[idx]--;
+            uint32_t rem = (uint32_t)t->count[idx];
+            if (rem == 0u) {
+                t->key_prefix51[idx] = 0u;
+                ips_c11_t2_clear_quarantine(st, can_id, d5);
+            }
+            return rem;
+        }
+    }
+    ips_c11_t2_clear_quarantine(st, can_id, d5);
+    return 0u;
 }
 
 int ips_c11_t2_commit_temporal(

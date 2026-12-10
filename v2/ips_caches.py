@@ -125,6 +125,17 @@ def _ensure_lib() -> ctypes.CDLL:
     lib.ips_c11_t2_clear_quarantine.argtypes = [ctypes.c_void_p, ctypes.c_uint16, u8_p]
     lib.ips_c11_t2_clear_quarantine.restype = None
 
+    lib.ips_c11_t2_pending_prefix_inc.argtypes = [ctypes.c_void_p, ctypes.c_uint16, u8_p]
+    lib.ips_c11_t2_pending_prefix_inc.restype = ctypes.c_uint32
+
+    lib.ips_c11_t2_pending_prefix_dec_and_clear.argtypes = [ctypes.c_void_p, ctypes.c_uint16, u8_p]
+    lib.ips_c11_t2_pending_prefix_dec_and_clear.restype = ctypes.c_uint32
+
+    lib.ips_c11_test_bump_uses_generation.argtypes = [
+        ctypes.c_void_p, ctypes.c_int32, ctypes.c_uint16, u8_p,
+    ]
+    lib.ips_c11_test_bump_uses_generation.restype = None
+
     lib.ips_c11_t2_commit_temporal.argtypes = [
         ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint64, ctypes.c_uint64, u8_p,
     ]
@@ -271,6 +282,20 @@ class IpsCachesC11:
     def t2_clear_quarantine(self, can_id: int, p5: bytes) -> None:
         self._fill5(p5)
         self._lib.ips_c11_t2_clear_quarantine(self._handle, can_id, self._b8_p)
+
+    def t2_pending_prefix_inc(self, can_id: int, p5: bytes) -> int:
+        self._fill5(p5)
+        return int(self._lib.ips_c11_t2_pending_prefix_inc(self._handle, can_id, self._b8_p))
+
+    def t2_pending_prefix_dec_and_clear(self, can_id: int, p5: bytes) -> int:
+        self._fill5(p5)
+        return int(self._lib.ips_c11_t2_pending_prefix_dec_and_clear(self._handle, can_id, self._b8_p))
+
+    def test_bump_uses_generation(self, table_kind: int, can_id: int, p8: bytes) -> None:
+        self._fill8(p8)
+        self._lib.ips_c11_test_bump_uses_generation(
+            self._handle, ctypes.c_int32(table_kind), ctypes.c_uint16(can_id), self._b8_p
+        )
 
     def t2_commit_temporal(self, id_slot: int, frame_seq: int, ts_ns: int, p8: bytes) -> bool:
         self._fill8(p8)

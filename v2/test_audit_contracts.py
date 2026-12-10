@@ -27,7 +27,14 @@ V2_DIR = os.path.dirname(os.path.abspath(__file__))
 if V2_DIR not in sys.path:
     sys.path.insert(0, V2_DIR)
 
-from datasets_chrono import CanTrace, ChronoSplit, compute_attack_episodes, inject_suffix_only_attack, load_opel_astra_chrono
+from datasets_chrono import (
+    CanTrace,
+    ChronoSplit,
+    compute_attack_episodes,
+    inject_in_range_step_attack,
+    inject_suffix_only_attack,
+    load_opel_astra_chrono,
+)
 from ips_caches import IPS_C1_PENDING_SUFFIX, IpsCachesC11, ThreeCacheConfig
 from level1_temporal import (
     L1_MODE_OPEN_PNP,
@@ -229,6 +236,76 @@ class TestAuditContracts(unittest.TestCase):
         m2 = run_can_simulation_v2(oa_suf.test, pol2, SimConfigV2(name="m2_suffix", separate_attacker_ecu=True))
         self.assertGreater(pol2.block_full_hits, 40, f"Expected Marco2 Cache2_BLOCK_FULL hits, got {pol2.block_full_hits}")
         self.assertGreater(m2.subsequent_burst_prevention_rate, 0.65, f"Expected >65% Marco2 suffix prevention, got {m2.subsequent_burst_prevention_rate}")
+
+    def test_6_shadow_admit_defers_temporal_commit_and_ar8_never_populates_block_full(self) -> None:
+        """Shadow-admit frames rejected by S2 MUST NOT contaminate temporal state; S2_AR8_TRAJ never inserts BLOCK_FULL."""
+        sp = _synthetic_split()
+        art = fit_and_calibrate_level0_level1(sp, id_mode=L1_MODE_OPEN_PNP, n_estimators=30, max_samples=128)
+        s2 = Stage2TemporalHybrid(sp, art.l1_engine.id_to_slot)
+        caches = IpsCachesC11(allow_sets=8, block_prefix_sets=8, block_full_sets=8, c1_quar_sets=8, stage2_q_max=16)
+
+        # Override Stage 2 to reject the next frame as S2_AR8_TRAJ (-0.60)
+        pol2 = Marco2IntegratedPolicy(
+            art,
+            stage2=s2,
+            l2_eng=None,
+            caches=caches,
+            cfg=Marco2Config(k_confirm_block=1),
+            override_s2_fn=lambda cid, p8, ts, g: (1, -0.60, "S2_AR8_TRAJ"),
+            enable_shadow_allow_admission=True,
+        )
+        # Warm up 1 benign frame
+        p_ok = bytes([0x10, 0x20, 0x30, 0x00, 0x00, 0x01, 0x02, 0x03])
+        pol2._commit_benign_state(0x100, 1, 10_000_000, p_ok)
+        s2_ts_before = s2._live_last_ts[art.l1_engine.id_to_slot[0x100]]
+
+        # Now send a malicious frame that passes B1 as ALLOW -> triggers SRC_SHADOW_ADMIT in on_phase_c_eof
+        p_bad = bytes([0x10, 0x20, 0x30, 0x00, 0x00, 0xDE, 0xAD, 0xBE])
+        pol2._cur_allow_hit = False
+        pol2._cur_in_quarantine = False
+        pol2._cur_suffix_diverged = False
+        pol2.on_phase_c_eof(
+            PhaseB2Info(frame_seq=2, ts_ns=20_000_000, can_id=0x100, payload_8=p_bad, b1_decision=Decision.ALLOW),
+            Decision.ALLOW,
+        )
+        # Before S2 verdict AND after S2 rejects it, live temporal history MUST NOT have committed p_bad!
+        self.assertEqual(s2._live_last_ts[art.l1_engine.id_to_slot[0x100]], s2_ts_before)
+        pol2.advance_time(25_000_000)
+        self.assertEqual(s2._live_last_ts[art.l1_engine.id_to_slot[0x100]], s2_ts_before)
+        # S2_AR8_TRAJ MUST NEVER populate Cache2_BLOCK_FULL or Cache2_BLOCK_PREFIX!
+        self.assertEqual(caches.lookup_block_full(0x100, p_bad, 25_000_000).hit, 0)
+        self.assertEqual(caches.lookup_block_prefix(0x100, p_bad[:5], 25_000_000).hit, 0)
+
+    def test_7_generation_mismatch_quota_and_injector_faithfulness(self) -> None:
+        """Generation-bound uses_rem signals contended on mismatch; injectors mutate strictly intended bytes."""
+        caches = IpsCachesC11(allow_sets=4, block_prefix_sets=4, block_full_sets=4, c1_quar_sets=4)
+        p8 = bytes([1, 2, 3, 4, 5, 6, 7, 8])
+        caches.t2_insert_block_full(0x120, p8, 10_000_000, 1, uses_left=5, now_ns=100)
+        caches.test_bump_uses_generation(2, 0x120, p8)
+        r = caches.lookup_block_full(0x120, p8, 200)
+        self.assertEqual(r.hit, 0)
+        self.assertEqual(r.contended, 1)
+
+        # Verify single-byte in_range_step and live-prefix suffix_only injectors
+        rng = np.random.default_rng(7)
+        n = 500
+        ts = np.arange(n, dtype=np.int64) * 10_000_000
+        cid = np.full(n, 0x0C5, dtype=np.uint16)
+        pay = rng.integers(0, 256, size=(n, 8), dtype=np.uint8)
+        base = CanTrace("synth_inj", ts, cid, pay, np.zeros(n, dtype=np.uint8), np.zeros(n, dtype=np.int32))
+
+        step_tr = inject_in_range_step_attack(base, base, target_can_id=0x0C5, target_byte=1, n_bursts=3, burst_len=10)
+        atk_idx = np.flatnonzero(step_tr.label == 1)
+        self.assertEqual(len(atk_idx), 30)
+        # All 7 non-target bytes MUST remain 100% identical to original live frames!
+        for b in range(8):
+            if b != 1:
+                self.assertTrue(np.array_equal(step_tr.payload[atk_idx, b], base.payload[atk_idx, b]))
+
+        suf_live = inject_suffix_only_attack(base, target_can_id=0x0C5, n_bursts=3, burst_len=10, preserve_live_prefix=True)
+        s_idx = np.flatnonzero(suf_live.label == 1)
+        self.assertTrue(np.array_equal(suf_live.payload[s_idx, :5], base.payload[s_idx, :5]))
+        self.assertFalse(np.array_equal(suf_live.payload[s_idx, 5:8], base.payload[s_idx, 5:8]))
 
 
 if __name__ == "__main__":

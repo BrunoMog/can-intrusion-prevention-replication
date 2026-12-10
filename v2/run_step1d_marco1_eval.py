@@ -116,6 +116,14 @@ class CalibratedStage2Hybrid:
         self._buf8 = np.empty(8, dtype=np.uint8)
         self._ptr8 = self._buf8.ctypes.data_as(__import__("ctypes").POINTER(__import__("ctypes").c_uint8))
 
+    @property
+    def memory_bytes(self) -> int:
+        """Exact C model footprint of Stage-2 static hybrid (global + per-ID QuantIsolationForests)."""
+        tot = int(self.global_q.memory_bytes)
+        for qm in self.per_id_q.values():
+            tot += int(qm.memory_bytes)
+        return tot
+
     def eval_one(self, can_id: int, payload_8: bytes) -> Tuple[int, float]:
         b = self._buf8
         b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7] = (
@@ -163,10 +171,8 @@ class EmpiricalLatencySampler:
         return v
 
 
-def _measure_l0_latency_profile(qmodel: QuantIsolationForest, cal_payload: np.ndarray) -> Tuple[np.ndarray, Dict[str, float]]:
-    n_bench = min(10_000, len(cal_payload))
-    lat_ns, _ = qmodel.bench_ns(cal_payload[:n_bench, :5], warmup=2000)
-    summary = {
+def _summarize_ns(lat_ns: np.ndarray) -> Dict[str, float]:
+    return {
         "n_samples": int(len(lat_ns)),
         "p50_ns": float(np.percentile(lat_ns, 50)),
         "p95_ns": float(np.percentile(lat_ns, 95)),
@@ -174,7 +180,35 @@ def _measure_l0_latency_profile(qmodel: QuantIsolationForest, cal_payload: np.nd
         "p999_ns": float(np.percentile(lat_ns, 99.9)),
         "max_ns": float(np.max(lat_ns)),
     }
-    return lat_ns, summary
+
+
+def _measure_rt_c_latency_profiles(
+    qmodel: QuantIsolationForest,
+    l1_eng: Any,
+    cal_ids: np.ndarray,
+    cal_ts: np.ndarray,
+    cal_payload: np.ndarray,
+) -> Tuple[Dict[str, np.ndarray], Dict[str, Dict[str, float]]]:
+    """Measure real C CLOCK_MONOTONIC_RAW latency profiles for L0, L1, and C11 Caches."""
+    n_bench = min(10_000, len(cal_payload))
+    l0_ns, _ = qmodel.bench_ns(cal_payload[:n_bench, :5], warmup=2000)
+
+    tmp_c = IpsCachesC11(allow_sets=128, block_prefix_sets=64, block_full_sets=64, c1_quar_sets=64, stage2_q_max=64)
+    for i in range(min(500, n_bench)):
+        cid = int(cal_ids[i])
+        sl = l1_eng.id_to_slot.get(cid, -1)
+        if sl >= 0:
+            tmp_c.t2_commit_temporal(sl, i + 1, int(cal_ts[i]), cal_payload[i].tobytes())
+        tmp_c.t2_insert_allow(cid, cal_payload[i].tobytes(), 10**18, i + 1, 64, 0)
+
+    l1_ns = l1_eng.bench_ns(tmp_c, cal_ids[:n_bench], cal_ts[:n_bench], cal_payload[:n_bench, :5])
+    c_allow_ns = tmp_c.bench_lookups_ns(cal_ids[:n_bench], cal_payload[:n_bench], table_kind=0)
+    c_bp_ns = tmp_c.bench_lookups_ns(cal_ids[:n_bench], cal_payload[:n_bench], table_kind=1)
+    cache_total_ns = c_allow_ns + c_bp_ns
+
+    vecs = {"l0": l0_ns, "l1": l1_ns, "cache": cache_total_ns}
+    summaries = {k: _summarize_ns(v) for k, v in vecs.items()}
+    return vecs, summaries
 
 
 def main() -> None:
@@ -185,13 +219,20 @@ def main() -> None:
     oa_replay = load_opel_astra_chrono("replay", train_frac=0.75, max_train_cal_frames=120_000, max_test_frames=220_000)
     oa_dos = load_opel_astra_chrono("dosattack", train_frac=0.75, max_train_cal_frames=120_000, max_test_frames=180_000)
     oa_fpay = load_opel_astra_chrono("fuzzing_payload", train_frac=0.75, max_train_cal_frames=120_000, max_test_frames=180_000)
-    oa_suffix = ChronoSplit(
-        dataset_name="OpelAstra_suffix_only",
+    oa_suffix_rec = ChronoSplit(
+        dataset_name="OpelAstra_suffix_recurring_75b",
         train=oa_testing.train,
         cal=oa_testing.cal,
-        test=inject_suffix_only_attack(oa_testing.test, n_bursts=5, burst_len=20),
+        test=inject_suffix_only_attack(oa_testing.test, n_bursts=5, burst_len=20, preserve_live_prefix=False),
     )
-    oa_suffix.verify_no_leakage()
+    oa_suffix_live = ChronoSplit(
+        dataset_name="OpelAstra_suffix_live_prefix",
+        train=oa_testing.train,
+        cal=oa_testing.cal,
+        test=inject_suffix_only_attack(oa_testing.test, n_bursts=5, burst_len=20, preserve_live_prefix=True),
+    )
+    oa_suffix_rec.verify_no_leakage()
+    oa_suffix_live.verify_no_leakage()
 
     scenarios: List[Tuple[str, ChronoSplit, str]] = [
         ("Speedometer", load_speedometer_chrono(train_frac=0.75), "speedo"),
@@ -199,16 +240,17 @@ def main() -> None:
         ("OpelAstra_replay", oa_replay, "oa"),
         ("OpelAstra_dosattack", oa_dos, "oa"),
         ("OpelAstra_fuzzing_pay", oa_fpay, "oa"),
-        ("OpelAstra_suffix_only", oa_suffix, "oa"),
+        ("OpelAstra_suffix_rec75", oa_suffix_rec, "oa"),
+        ("OpelAstra_suffix_live", oa_suffix_live, "oa"),
         ("OpelAstra_benign_only", oa_testing, "oa"),
     ]
 
     # Cache fitted models per vehicle family (strictly Bloco 1 + Bloco 2)
-    fitted_cache: Dict[str, Tuple[Any, Any, CalibratedStage2Hybrid, np.ndarray, Dict[str, float]]] = {}
+    fitted_cache: Dict[str, Tuple[Any, Any, CalibratedStage2Hybrid, Dict[str, np.ndarray], Dict[str, Dict[str, float]]]] = {}
 
     header = (
         f"{'Scenario':22s} | {'Mode / ECU':28s} | {'ImmPrev':>7s} | {'Subseq':>7s} | "
-        f"{'FFE':>4s} | {'FPR_e2e':>8s} | {'WorstID':>8s} | {'Atk/BenBO':>9s} | {'D4Miss':>6s}"
+        f"{'FFE':>4s} | {'Disr1st':>8s} | {'PermLoss':>8s} | {'WorstID':>8s} | {'Atk/BenBO':>9s} | {'D4Miss':>6s}"
     )
     print(header)
     print("-" * len(header))
@@ -224,10 +266,12 @@ def main() -> None:
                 sp, id_mode=L1_MODE_PROVISIONED, alpha_hard_total=0.0015, alpha_soft_total=0.06
             )
             s2 = CalibratedStage2Hybrid(sp)
-            lat_vec, lat_summary = _measure_l0_latency_profile(art_open.qmodel_l0, sp.cal.payload)
-            fitted_cache[fam_key] = (art_open, art_prov, s2, lat_vec, lat_summary)
+            lat_vecs, lat_summaries = _measure_rt_c_latency_profiles(
+                art_open.qmodel_l0, art_open.l1_engine, sp.cal.can_id, sp.cal.ts_ns, sp.cal.payload
+            )
+            fitted_cache[fam_key] = (art_open, art_prov, s2, lat_vecs, lat_summaries)
 
-        art_open, art_prov, s2, lat_vec, lat_summary = fitted_cache[fam_key]
+        art_open, art_prov, s2, lat_vecs, lat_summaries = fitted_cache[fam_key]
         all_ids = np.unique(np.concatenate([sp.train.can_id, sp.cal.can_id, sp.test.can_id]))
         ecu_map_8 = build_synthetic_ecu_grouping(all_ids, n_ecus=8, seed=42)
 
@@ -246,7 +290,8 @@ def main() -> None:
             },
             "l0_memory_bytes": art_open.qmodel_l0.memory_bytes,
             "l1_memory_bytes": art_open.l1_engine.memory_bytes,
-            "l0_measured_latency_ns": lat_summary,
+            "stage2_async_c_bytes": s2.memory_bytes,
+            "measured_c_latency_ns": lat_summaries,
             "runs": {},
         }
 
@@ -255,7 +300,6 @@ def main() -> None:
             ("Marco1_OpenPnP_MultiECU8", art_open, ecu_map_8, False),
             ("Marco1_Prov_ProxyID", art_prov, None, False),
         ]
-        # Versioned counterfactual ablation for Anti-State-Freeze Latch-Up Invariant
         if sc_name == "OpelAstra_benign_only":
             run_specs.append(("Marco1_NoAntiLatchUp_ProxyID", art_open, None, True))
 
@@ -276,7 +320,9 @@ def main() -> None:
                 cfg=tcfg,
                 enable_shadow_allow_admission=True,
                 allow_l1_payload_hard_block=allow_l1_hard,
-                exec_d4_sampler=EmpiricalLatencySampler(lat_vec),
+                exec_d4_sampler=EmpiricalLatencySampler(lat_vecs["l0"]),
+                exec_l1_sampler=EmpiricalLatencySampler(lat_vecs["l1"]),
+                exec_cache_sampler=EmpiricalLatencySampler(lat_vecs["cache"]),
             )
             pol.warmup_from_trace(w_ids, w_ts, w_pay)
 
@@ -286,11 +332,15 @@ def main() -> None:
             entry = m.to_dict()
             entry["policy_telemetry"] = pol.get_policy_counters()
             entry["cache_memory_bytes"] = caches.memory_bytes
+            rt_c_bytes = art.qmodel_l0.memory_bytes + art.l1_engine.memory_bytes + caches.memory_bytes
             entry["memory_breakdown_bytes"] = {
                 "l0_bytes": art.qmodel_l0.memory_bytes,
                 "l1_bytes": art.l1_engine.memory_bytes,
                 "caches_c11_bytes": caches.memory_bytes,
-                "total_bytes": art.qmodel_l0.memory_bytes + art.l1_engine.memory_bytes + caches.memory_bytes,
+                "rt_path_c_bytes": rt_c_bytes,
+                "stage2_async_c_bytes": s2.memory_bytes,
+                "total_c_models_bytes": rt_c_bytes + s2.memory_bytes,
+                "python_runtime_excluded": True,
             }
             sc_out["runs"][run_label] = entry
 
@@ -299,7 +349,8 @@ def main() -> None:
             print(
                 f"{sc_name:22s} | {run_label:28s} | {imm_s:>7s} | {sub_s:>7s} | "
                 f"{m.first_frame_exposure_count:4d} | "
-                f"{100.0 * m.e2e_benign_disruption_rate_global:7.3f}% | "
+                f"{100.0 * m.first_attempt_benign_disruption_rate:7.3f}% | "
+                f"{100.0 * m.permanent_benign_loss_rate:7.3f}% | "
                 f"{100.0 * m.worst_can_id_benign_disruption_rate:7.2f}% | "
                 f"{m.attacker_bus_off_events:4d}/{m.benign_ecu_bus_off_events:<4d} | "
                 f"{m.deadline_misses_d4:6d}",

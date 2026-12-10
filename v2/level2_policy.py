@@ -263,7 +263,9 @@ class Stage2TemporalHybrid:
         # Live runtime causal 4-frame history ring (reset before each test simulation!)
         self._live_hist: Dict[int, List[np.ndarray]] = {}
         self._live_last_ts: Dict[int, int] = {}
-        self._reanchor_cand: Dict[int, Tuple[np.ndarray, int]] = {}
+        # Re-anchor state: slot -> list of (payload_f32, ts_ns) probes after a long stale gap
+        self._reanchor_cand: Dict[int, List[Tuple[np.ndarray, int]]] = {}
+        self._last_reanchor_hist: Dict[int, List[Tuple[bytes, int]]] = {}
         self._buf8 = np.empty(8, dtype=np.uint8)
         self._ptr8 = self._buf8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
 
@@ -271,6 +273,15 @@ class Stage2TemporalHybrid:
         self._live_hist.clear()
         self._live_last_ts.clear()
         self._reanchor_cand.clear()
+        self._last_reanchor_hist.clear()
+
+    @property
+    def memory_bytes(self) -> int:
+        """Exact C model memory footprint of Stage2TemporalHybrid (global + per-ID iForest + AR8)."""
+        tot = int(self.global_q.memory_bytes) + int(self.ar8_eng.memory_bytes)
+        for qm in self.per_id_q.values():
+            tot += int(qm.memory_bytes)
+        return tot
 
     def commit_live_benign(self, can_id: int, ts_ns: int, payload_8: bytes) -> None:
         """Update Stage 2's causal 4-frame history strictly on approved ALLOW frames."""
@@ -342,30 +353,115 @@ class Stage2TemporalHybrid:
                 x8 = np.frombuffer(payload_8, dtype=np.uint8).astype(np.float32)
 
                 # Post-gap re-anchoring: if the old history is stale (> max(150 ms, 10*mu_dt)) AND
-                # we observe 2 consecutive statically valid frames consistent with Bloco-1 p99 step
-                # smoothness over `active_mask` bytes, allow re-anchoring!
-                reanchor_gap_ns = max(150_000_000.0, 10.0 * mu_dt)
+                # we observe consecutive statically valid frames consistent with Bloco-1 smoothness
+                # (2-frame bounded velocity OR 3-frame bounded acceleration for higher-speed driving)
+                # over `active_mask` bytes, re-anchor with the true observed trajectory (preserving velocity!).
+                reanchor_gap_ns = max(250_000_000.0, 15.0 * mu_dt)
                 if mu_dt > 0.0 and dt_ns > reanchor_gap_ns:
-                    cand = self._reanchor_cand.get(sl)
-                    if cand is not None and (ts_ns - cand[1]) <= 2.5 * mu_dt:
-                        step_lim = self.sigma_step8.get(sl, np.full(8, 4.0, dtype=np.float32))
-                        step_ok = True
+                    step_lim = self.sigma_step8.get(sl, np.full(8, 4.0, dtype=np.float32))
+                    probes = self._reanchor_cand.get(sl)
+                    if probes is None or (ts_ns - probes[-1][1]) > 2.5 * mu_dt:
+                        self._reanchor_cand[sl] = [(x8.copy(), ts_ns)]
+                        return 1, -0.001, "S2_REANCHOR_PROBE"
+
+                    def _circ_delta(a: np.ndarray, b_arr: np.ndarray) -> np.ndarray:
+                        d = a - b_arr
+                        if wm != 0:
+                            for kb in range(8):
+                                if (wm >> kb) & 1:
+                                    if d[kb] > 128.0:
+                                        d[kb] -= 256.0
+                                    elif d[kb] < -128.0:
+                                        d[kb] += 256.0
+                        return d
+
+                    def _build_reanchor_traj(pts: List[Tuple[np.ndarray, int]]) -> List[Tuple[bytes, int]]:
+                        # Produce 4 chronologically ordered (oldest -> newest) frames preserving velocity!
+                        p_last, t_last = pts[-1]
+                        p_prev, t_prev = pts[-2]
+                        vel = _circ_delta(p_last, p_prev)
+                        dt_step = max(1, int(t_last - t_prev))
+                        seq_pts: List[Tuple[np.ndarray, int]] = list(pts)
+                        while len(seq_pts) < 4:
+                            p_old, t_old = seq_pts[0]
+                            p_ext = p_old - vel
+                            if wm != 0:
+                                for kb in range(8):
+                                    if (wm >> kb) & 1:
+                                        p_ext[kb] = p_ext[kb] % 256.0
+                                    else:
+                                        p_ext[kb] = float(np.clip(p_ext[kb], 0.0, 255.0))
+                            else:
+                                p_ext = np.clip(p_ext, 0.0, 255.0)
+                            seq_pts.insert(0, (p_ext, max(0, t_old - dt_step)))
+                        out_h: List[Tuple[bytes, int]] = []
+                        for p_arr, t_v in seq_pts[-4:]:
+                            u8 = np.rint(p_arr).astype(np.int32)
+                            if wm != 0:
+                                for kb in range(8):
+                                    if (wm >> kb) & 1:
+                                        u8[kb] = u8[kb] & 0xFF
+                                    else:
+                                        u8[kb] = int(np.clip(u8[kb], 0, 255))
+                            else:
+                                u8 = np.clip(u8, 0, 255)
+                            out_h.append((u8.astype(np.uint8).tobytes(), int(t_v)))
+                        return out_h
+
+                    d_last = _circ_delta(x8, probes[-1][0])
+                    vel_ok = True
+                    for kb in range(8):
+                        if not ((am >> kb) & 1):
+                            continue
+                        if abs(float(d_last[kb])) > float(step_lim[kb]):
+                            vel_ok = False
+                            break
+
+                    if vel_ok:
+                        pts = probes + [(x8.copy(), ts_ns)]
+                        self._last_reanchor_hist[sl] = _build_reanchor_traj(pts)
+                        self._reanchor_cand.pop(sl, None)
+                        return 0, float(max(0.05, static_margin)), "S2_REANCHOR_ALLOW"
+
+                    # 3-frame constant-velocity re-anchor (for speeds exceeding Bloco-1 p99, e.g. highway):
+                    # Require a longer stale gap (`>= max(400 ms, 30 * mu_dt)`) so a 200-300 ms attack ramp
+                    # cannot hijack the re-anchor mid-burst, while genuine sustained driving recovers cleanly!
+                    high_speed_gap_ns = max(400_000_000.0, 30.0 * mu_dt)
+                    if dt_ns > high_speed_gap_ns:
+                        if len(probes) == 1:
+                            plausible_vel = True
+                            for kb in range(8):
+                                if not ((am >> kb) & 1):
+                                    continue
+                                if abs(float(d_last[kb])) > max(4.0 * float(step_lim[kb]), 24.0):
+                                    plausible_vel = False
+                                    break
+                            if plausible_vel:
+                                probes.append((x8.copy(), ts_ns))
+                                return 1, -0.001, "S2_REANCHOR_PROBE"
+                            self._reanchor_cand[sl] = [(x8.copy(), ts_ns)]
+                            return 1, -0.001, "S2_REANCHOR_PROBE"
+
+                        # 3rd consecutive probe: check smooth circular acceleration |Δ²x| <= step_lim
+                        d_prev = _circ_delta(probes[-1][0], probes[-2][0])
+                        accel_ok = True
                         for kb in range(8):
                             if not ((am >> kb) & 1):
                                 continue
-                            de = abs(float(x8[kb]) - float(cand[0][kb]))
-                            if (wm >> kb) & 1:
-                                de = min(de, 256.0 - de)
-                            if de > float(step_lim[kb]):
-                                step_ok = False
+                            if abs(float(d_last[kb] - d_prev[kb])) > float(step_lim[kb]):
+                                accel_ok = False
                                 break
-                        if step_ok:
+                            if abs(float(d_last[kb])) > max(4.0 * float(step_lim[kb]), 24.0):
+                                accel_ok = False
+                                break
+                        if accel_ok:
+                            pts = probes + [(x8.copy(), ts_ns)]
+                            self._last_reanchor_hist[sl] = _build_reanchor_traj(pts)
                             self._reanchor_cand.pop(sl, None)
                             return 0, float(max(0.05, static_margin)), "S2_REANCHOR_ALLOW"
-                        self._reanchor_cand.pop(sl, None)
-                    else:
-                        self._reanchor_cand[sl] = (x8.copy(), ts_ns)
-                        return 1, -0.001, "S2_REANCHOR_PROBE"
+
+                    self._reanchor_cand[sl] = [(x8.copy(), ts_ns)]
+                    return 1, -0.001, "S2_REANCHOR_PROBE"
 
                 pred8 = self.ar8_eng.predict_ar8_from_hist(sl, np.stack(r, axis=0), dt_ns)
                 if pred8 is not None:
@@ -482,6 +578,9 @@ class Marco2IntegratedPolicy:
         override_s2_fn: Optional[Callable[[int, bytes, int, int], Tuple[int, float, str]]] = None,
         enable_shadow_allow_admission: bool = True,
         exec_d4_sampler: Optional[Callable[[], int]] = None,
+        exec_l1_sampler: Optional[Callable[[], int]] = None,
+        exec_l2_sampler: Optional[Callable[[], int]] = None,
+        exec_cache_sampler: Optional[Callable[[], int]] = None,
     ) -> None:
         self.art = l1_artifacts
         self.q0 = l1_artifacts.qmodel_l0
@@ -494,6 +593,9 @@ class Marco2IntegratedPolicy:
         self.caches = caches or IpsCachesC11(stage2_q_max=self.ccfg.stage2_q_max)
         self.enable_shadow_allow_admission = bool(enable_shadow_allow_admission)
         self.exec_d4_sampler = exec_d4_sampler
+        self.exec_l1_sampler = exec_l1_sampler
+        self.exec_l2_sampler = exec_l2_sampler
+        self.exec_cache_sampler = exec_cache_sampler
 
         self._buf5 = np.empty(5, dtype=np.uint8)
         self._buf5_ptr = self._buf5.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
@@ -508,8 +610,8 @@ class Marco2IntegratedPolicy:
         self._cur_suffix_diverged = False
         self._cur_g_eff = 1
 
-        # Stage-2 async heap: (done_t, seq, cid, p8, src_mask, is_anom, s2_score, reason)
-        self._s2_heap: List[Tuple[int, int, int, bytes, int, int, float, str]] = []
+        # Stage-2 async heap: (done_t, frame_ts_ns, seq, cid, p8, src_mask, is_anom, s2_score, reason)
+        self._s2_heap: List[Tuple[int, int, int, int, bytes, int, int, float, str]] = []
         self._s2_pending_keys: Set[Tuple[int, bytes]] = set()
         self._s2_pending_prefix_cnt: Dict[Tuple[int, bytes], int] = {}
 
@@ -539,6 +641,21 @@ class Marco2IntegratedPolicy:
         if self.exec_d4_sampler is not None:
             return int(self.exec_d4_sampler())
         return int(self.ccfg.sim_exec_d4_ns)
+
+    def _sample_l1_ns(self) -> int:
+        if self.exec_l1_sampler is not None:
+            return int(self.exec_l1_sampler())
+        return int(self.cfg.sim_exec_l1_ns)
+
+    def _sample_l2_ns(self) -> int:
+        if self.exec_l2_sampler is not None:
+            return int(self.exec_l2_sampler())
+        return int(self.cfg.sim_exec_l2_b1_ns)
+
+    def _sample_cache_ns(self) -> int:
+        if self.exec_cache_sampler is not None:
+            return int(self.exec_cache_sampler())
+        return int(self.ccfg.sim_exec_d7_ns)
 
     def warmup_from_trace(self, ids: np.ndarray, ts: np.ndarray, payloads: np.ndarray) -> None:
         if self.l2 is not None:
@@ -579,7 +696,7 @@ class Marco2IntegratedPolicy:
 
     def advance_time(self, sim_t_ns: int) -> None:
         while self._s2_heap and self._s2_heap[0][0] <= sim_t_ns:
-            done_t, seq, cid, p8, src_mask, is_anom, s2_score, reason = heapq.heappop(self._s2_heap)
+            done_t, frame_ts_ns, seq, cid, p8, src_mask, is_anom, s2_score, reason = heapq.heappop(self._s2_heap)
             self._s2_pending_keys.discard((cid, p8))
             p5 = p8[:5]
 
@@ -601,53 +718,82 @@ class Marco2IntegratedPolicy:
                 self._id_traj_guard_until_ns.pop(cid, None)
                 if not from_cad:
                     self.caches.t2_insert_allow(cid, p8, done_t + self.ccfg.allow_ttl_ns, seq, 64, done_t)
-                if not from_shadow:
-                    if reason == "S2_REANCHOR_ALLOW" and self.l2 is not None:
-                        sl = self.l1.id_to_slot.get(cid, -1)
-                        if sl >= 0:
-                            for _ in range(4):
+                # Commit temporal state STRICTLY AFTER Stage-2 validation (including Shadow-Admission!)
+                if reason == "S2_REANCHOR_ALLOW":
+                    sl = self.l1.id_to_slot.get(cid, -1)
+                    traj = self.stage2._last_reanchor_hist.pop(sl, None) if sl >= 0 else None
+                    if traj and sl >= 0:
+                        # Seed 4-frame trajectory in chronological order preserving true velocity!
+                        self.stage2._live_hist[sl] = [
+                            np.frombuffer(pb, dtype=np.uint8).copy() for pb, _ in reversed(traj)
+                        ]
+                        self.stage2._live_last_ts[sl] = int(traj[-1][1])
+                        self.stage2._reanchor_cand.pop(sl, None)
+                        if self.l2 is not None:
+                            for pb, t_v in traj:
                                 self._seq_offset += 1
                                 self.l2.t2_commit_and_precompute(
-                                    self.caches, sl, seq + self._seq_offset, done_t, p8
+                                    self.caches, sl, seq + self._seq_offset, int(t_v), pb
                                 )
-                        self.stage2.commit_live_benign(cid, done_t, p8)
+                        else:
+                            self.caches.t2_commit_temporal(sl, seq, frame_ts_ns, p8)
                     else:
-                        self._commit_benign_state(cid, seq, done_t, p8)
+                        self._commit_benign_state(cid, seq, frame_ts_ns, p8)
+                else:
+                    self._commit_benign_state(cid, seq, frame_ts_ns, p8)
             else:
-                # Shadow-admission jobs require high-confidence anomaly (e.g. S2_DOMAIN_VIOL = -0.50)
-                # to admit into Cache2_BLOCK_FULL, preventing marginal iForest_8B FPs from blocking!
-                s2_thr = -0.25 if from_shadow else self.ccfg.tau_block_cache_s2
+                # Shadow-admission jobs require high-confidence static/domain anomaly to admit
+                # into Cache2_BLOCK_FULL (extra margin -0.40 on marginal iForest_8B FPs).
+                if from_shadow:
+                    s2_thr = -0.40 if reason == "S2_IFOREST_8B" else -0.25
+                else:
+                    s2_thr = self.ccfg.tau_block_cache_s2
                 if s2_score <= s2_thr:
-                    if self.cfg.enable_id_traj_guard and reason == "S2_AR8_TRAJ" and s2_score <= -0.20:
-                        id_cnt = self._bump_confirm(self._id_traj_confirm, cid, done_t)
-                        if id_cnt >= self.cfg.k_confirm_block:
-                            self._id_traj_guard_until_ns[cid] = done_t + self.cfg.id_traj_guard_ttl_ns
-
-                    # Strict suspect-origin contract: NEVER promote pure cadence (R_dt), pure trajectory
-                    # (R_L2 / S2_AR8_TRAJ), suffix divergence, or shadow-admit anomalies into BLOCK_PREFIX!
-                    prefix_evidence = bool(
-                        src_mask & (SRC_L0_STATIC | SRC_UNSEEN_ID | SRC_DOMAIN_EXCL | SRC_R_L1)
-                    ) or reason in ("S2_UNSEEN_ID", "S2_DOMAIN_VIOL_PREFIX")
-                    forbid_prefix = bool(
-                        src_mask & (SRC_R_DT | SRC_R_L2 | SRC_SUFFIX_DIV | SRC_SHADOW_ADMIT)
-                    ) or reason in ("S2_AR8_TRAJ", "S2_DOMAIN_VIOL_SUFFIX")
-
-                    if prefix_evidence and not forbid_prefix:
-                        cnt = self._bump_confirm(self._prefix_confirm, (cid, p5), done_t)
-                        if cnt >= self.cfg.k_confirm_block:
-                            self.caches.t2_insert_block_prefix(
-                                cid, p5, done_t + self.ccfg.block_prefix_ttl_ns, seq, 32, done_t
-                            )
-                        else:
-                            self.hysteresis_suppressed_promotions += 1
+                    if reason == "S2_AR8_TRAJ":
+                        # Pure trajectory anomaly on a statically valid payload: arm short self-healing
+                        # per-ID trajectory guard (30 ms) ONLY when Phase B1 flagged the trajectory
+                        # (never from clean Shadow-Admission!), NEVER pollute Cache2_BLOCK_PREFIX/FULL!
+                        if self.cfg.enable_id_traj_guard and (not from_shadow) and s2_score <= -0.20:
+                            id_cnt = self._bump_confirm(self._id_traj_confirm, cid, done_t)
+                            if id_cnt >= self.cfg.k_confirm_block:
+                                self._id_traj_guard_until_ns[cid] = done_t + self.cfg.id_traj_guard_ttl_ns
                     else:
-                        cnt = self._bump_confirm(self._full_confirm, (cid, p8), done_t)
-                        if cnt >= self.cfg.k_confirm_block:
-                            self.caches.t2_insert_block_full(
-                                cid, p8, done_t + self.ccfg.block_full_ttl_ns, seq, 32, done_t
+                        # Static / content anomaly (S2_IFOREST_8B, S2_DOMAIN_VIOL_*, S2_UNSEEN_ID, SUFFIX_DIV)
+                        # Route prefix-evidenced static anomalies to Cache2_BLOCK_PREFIX; reserve
+                        # Cache2_BLOCK_FULL strictly for suffix/shadow/non-prefix static anomalies!
+                        is_explicit_prefix_viol = reason in ("S2_UNSEEN_ID", "S2_DOMAIN_VIOL_PREFIX")
+                        is_explicit_suffix_viol = reason == "S2_DOMAIN_VIOL_SUFFIX" or bool(
+                            src_mask & SRC_SUFFIX_DIV
+                        )
+                        has_static_prefix_src = bool(
+                            src_mask & (SRC_L0_STATIC | SRC_UNSEEN_ID | SRC_DOMAIN_EXCL | SRC_R_L1)
+                        )
+                        prefix_evidence = has_static_prefix_src or is_explicit_prefix_viol
+                        forbid_prefix = (
+                            bool(src_mask & (SRC_R_DT | SRC_SUFFIX_DIV | SRC_SHADOW_ADMIT))
+                            or is_explicit_suffix_viol
+                            or (
+                                bool(src_mask & SRC_R_L2)
+                                and not (has_static_prefix_src or is_explicit_prefix_viol)
                             )
+                        )
+
+                        if prefix_evidence and not forbid_prefix:
+                            cnt = self._bump_confirm(self._prefix_confirm, (cid, p5), done_t)
+                            if cnt >= self.cfg.k_confirm_block:
+                                self.caches.t2_insert_block_prefix(
+                                    cid, p5, done_t + self.ccfg.block_prefix_ttl_ns, seq, 32, done_t
+                                )
+                            else:
+                                self.hysteresis_suppressed_promotions += 1
                         else:
-                            self.hysteresis_suppressed_promotions += 1
+                            cnt = self._bump_confirm(self._full_confirm, (cid, p8), done_t)
+                            if cnt >= self.cfg.k_confirm_block:
+                                self.caches.t2_insert_block_full(
+                                    cid, p8, done_t + self.ccfg.block_full_ttl_ns, seq, 32, done_t
+                                )
+                            else:
+                                self.hysteresis_suppressed_promotions += 1
 
     def _stage2_queue_full(self) -> bool:
         return len(self._s2_heap) >= self.ccfg.stage2_q_max
@@ -681,6 +827,7 @@ class Marco2IntegratedPolicy:
             self._s2_heap,
             (
                 ts_ns + self.ccfg.stage2_sim_latency_ns,
+                ts_ns,
                 seq,
                 cid,
                 p8,
@@ -816,7 +963,12 @@ class Marco2IntegratedPolicy:
         if z_unseen >= L1_ZONE_SOFT:
             self._cur_src_mask |= SRC_UNSEEN_ID
 
-        exec_ns = self._sample_d4_ns() + self.cfg.sim_exec_l1_ns + (self.cfg.sim_exec_l2_b1_ns if used_l2 else 0)
+        exec_ns = (
+            self._sample_d4_ns()
+            + self._sample_l1_ns()
+            + self._sample_cache_ns()
+            + (self._sample_l2_ns() if used_l2 else 0)
+        )
         z_max = max(z0, z_temp, z_unseen)
 
         if z_max == L1_ZONE_HARD:
@@ -898,23 +1050,25 @@ class Marco2IntegratedPolicy:
             )
             return
 
-        self._commit_benign_state(cid, seq, now, p8)
-
-        # Best-effort Stage-2-validated shadow admission into Cache2_ALLOW for clean misses
+        # Best-effort Stage-2-validated shadow admission into Cache2_ALLOW for clean misses:
+        # Defer temporal state commit until Stage 2 confirms is_anom == 0 (zero state contamination!)
         if (
             self.enable_shadow_allow_admission
             and not self._cur_allow_hit
             and info.b1_decision == Decision.ALLOW
             and len(self._s2_heap) < (self.ccfg.stage2_q_max // 2)
         ):
-            self._enqueue_stage2(
+            if self._enqueue_stage2(
                 ts_ns=now,
                 seq=seq,
                 cid=cid,
                 p8=p8,
                 src_mask=SRC_SHADOW_ADMIT,
                 g_eff=self._cur_g_eff,
-            )
+            ):
+                return
+
+        self._commit_benign_state(cid, seq, now, p8)
 
     def on_wire_abort(self, frame_seq: int, ts_ns: int, can_id: int, aborted_at: str) -> None:
         pass

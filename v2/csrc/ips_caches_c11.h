@@ -15,7 +15,25 @@ _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "ISO C11 lock-free atomic uint32_t req
 
 #define IPS_CACHE_WAYS             4u
 #define IPS_MAX_CAN_ID_SLOTS       128u
-#define IPS_T1_LOCAL_QUAR_CAP      16u
+#define IPS_T1_LOCAL_QUAR_CAP      128u
+#define IPS_T2_PENDING_PREFIX_CAP  256u
+
+/* Explicit suspect-origin bitmask shared identically across C11 and Python */
+#define IPS_SRC_NONE               0u
+#define IPS_SRC_L0_STATIC          (1u << 0)
+#define IPS_SRC_R_DT               (1u << 1)
+#define IPS_SRC_R_L1               (1u << 2)
+#define IPS_SRC_UNSEEN_ID          (1u << 3)
+#define IPS_SRC_SUFFIX_DIV         (1u << 4)
+#define IPS_SRC_SHADOW_ADMIT       (1u << 5)
+#define IPS_SRC_R_L2               (1u << 6)
+#define IPS_SRC_DOMAIN_EXCL        (1u << 7)
+
+static inline int ips_c11_may_admit_block_prefix(uint8_t src_mask) {
+    uint8_t allow = (uint8_t)(IPS_SRC_L0_STATIC | IPS_SRC_UNSEEN_ID | IPS_SRC_DOMAIN_EXCL | IPS_SRC_R_L1);
+    uint8_t forbid = (uint8_t)(IPS_SRC_R_DT | IPS_SRC_R_L2 | IPS_SRC_SUFFIX_DIV | IPS_SRC_SHADOW_ADMIT);
+    return ((src_mask & allow) != 0u) && ((src_mask & forbid) == 0u);
+}
 
 /* Cache 1 quarantine / pending states */
 #define IPS_C1_EMPTY               0u
@@ -126,6 +144,13 @@ typedef struct {
     uint32_t cursor;
 } T1LocalQuarantine;
 
+/* Thread-2-private bounded per-prefix pending Stage-2 counter (sole writer: Thread 2).
+ * Ensures Cache1 quarantine is cleared ONLY when ALL pending jobs for `(can_id, p5)` finish. */
+typedef struct {
+    uint64_t key_prefix51[IPS_T2_PENDING_PREFIX_CAP];
+    uint16_t count[IPS_T2_PENDING_PREFIX_CAP];
+} T2PendingPrefixTable;
+
 /* ============================================================================
  * 4. SPSC Bounded Ring Buffers (Thread 1 -> Thread 2 -> Thread 3 -> Thread 2)
  * ============================================================================ */
@@ -136,7 +161,7 @@ typedef struct {
     uint64_t payload_u64;
     uint16_t can_id;
     uint8_t  event_type;       /* IPS_EVT_* */
-    uint8_t  prefix_flagged_s1;/* 1 if Stage 1 flagged D0..D4 (controls Cache2_BLOCK_PREFIX admission) */
+    uint8_t  src_mask;         /* IPS_SRC_* explicit suspect-origin bitmask */
 } IpsEventT1ToT2;
 
 typedef struct {
@@ -144,7 +169,7 @@ typedef struct {
     uint64_t ts_ns;
     uint64_t payload_u64;
     uint16_t can_id;
-    uint8_t  prefix_flagged_s1;
+    uint8_t  src_mask;         /* IPS_SRC_* explicit suspect-origin bitmask */
     uint8_t  from_suffix_div;
 } IpsStage2Job;
 
@@ -155,7 +180,7 @@ typedef struct {
     double   s2_score;         /* Signed decision_function (< 0 => anomaly; < tau_block_cache => high conf) */
     uint16_t can_id;
     uint8_t  verdict;          /* IPS_S2_VERDICT_ALLOW / BLOCK */
-    uint8_t  prefix_flagged_s1;
+    uint8_t  src_mask;         /* IPS_SRC_* explicit suspect-origin bitmask */
     uint8_t  from_suffix_div;
 } IpsStage2Verdict;
 
@@ -186,6 +211,9 @@ typedef struct {
 
     /* Thread-1-private immediate suffix-divergence quarantine */
     T1LocalQuarantine   t1_local_quar;
+
+    /* Thread-2-private per-prefix pending Stage-2 job counter */
+    T2PendingPrefixTable t2_pending_prefix;
 
     /* SPSC Rings enforcing strict 3-thread single-writer topology */
     IpsSpscRing         ring_t1_to_t2;
@@ -313,6 +341,18 @@ void ips_c11_t2_set_quarantine(
 );
 
 void ips_c11_t2_clear_quarantine(IpsC11State *st, uint16_t can_id, const uint8_t d5[5]);
+
+/* Thread-2-private per-prefix pending Stage-2 counter (clears quarantine ONLY when count hits 0) */
+uint32_t ips_c11_t2_pending_prefix_inc(IpsC11State *st, uint16_t can_id, const uint8_t d5[5]);
+uint32_t ips_c11_t2_pending_prefix_dec_and_clear(IpsC11State *st, uint16_t can_id, const uint8_t d5[5]);
+
+/* Test helper: corrupt only the generation tag in uses_rem to prove generation-bound CAS aborts */
+void ips_c11_test_bump_uses_generation(
+    IpsC11State  *st,
+    int32_t       table_kind,
+    uint16_t      can_id,
+    const uint8_t d8[8]
+);
 
 /* Monotonic temporal commit on authoritative_state[id_slot] + SPSC Triple Buffer publish.
  * Returns 1 if committed (seq > last_committed_seq), 0 if skipped (increments late_s2_state_skips). */

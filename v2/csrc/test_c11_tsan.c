@@ -58,7 +58,7 @@ static void *thread3_stage2_worker(void *arg) {
             v.ts_ns = job.ts_ns;
             v.payload_u64 = job.payload_u64;
             v.can_id = job.can_id;
-            v.prefix_flagged_s1 = job.prefix_flagged_s1;
+            v.src_mask = job.src_mask;
             v.from_suffix_div = job.from_suffix_div;
             /* Deterministic synthetic Stage-2 rule: suffix byte D7 == 0xEE is malicious */
             uint8_t d7 = (uint8_t)(job.payload_u64 & 0xFFu);
@@ -98,23 +98,25 @@ static void *thread2_state_manager(void *arg) {
             for (int b = 0; b < 8; b++) {
                 pay[b] = (uint8_t)((vd.payload_u64 >> (56 - 8 * b)) & 0xFFu);
             }
-            ips_c11_t2_clear_quarantine(st, vd.can_id, pay);
+            ips_c11_t2_pending_prefix_dec_and_clear(st, vd.can_id, pay);
 
             if (vd.verdict == IPS_S2_VERDICT_ALLOW) {
-                ips_c11_t2_insert_allow(
-                    st, vd.can_id, pay, pay + 5,
-                    vd.ts_ns + 100000000ULL, vd.frame_seq, 64u, vd.ts_ns
-                );
+                if (!(vd.src_mask & IPS_SRC_R_DT)) {
+                    ips_c11_t2_insert_allow(
+                        st, vd.can_id, pay, pay + 5,
+                        vd.ts_ns + 100000000ULL, vd.frame_seq, 64u, vd.ts_ns
+                    );
+                }
                 uint32_t slot = (uint32_t)(vd.can_id & 0x7Fu);
                 ips_c11_t2_commit_temporal(st, slot, vd.frame_seq, vd.ts_ns, pay);
             } else {
-                if (vd.prefix_flagged_s1) {
+                if (ips_c11_may_admit_block_prefix(vd.src_mask)) {
                     ips_c11_t2_insert_block_prefix(
                         st, vd.can_id, pay,
                         vd.ts_ns + 25000000ULL, vd.frame_seq, 16u, vd.ts_ns
                     );
                 } else {
-                    /* Suffix-only anomaly: ONLY Cache2_BLOCK_FULL (75-bit), NEVER BLOCK_PREFIX */
+                    /* Suffix-only / cadence / trajectory anomaly: ONLY Cache2_BLOCK_FULL (75-bit) */
                     ips_c11_t2_insert_block_full(
                         st, vd.can_id, pay,
                         vd.ts_ns + 25000000ULL, vd.frame_seq, 16u, vd.ts_ns
@@ -144,15 +146,17 @@ static void *thread2_state_manager(void *arg) {
                         ev.ts_ns + 5000000ULL, ev.frame_seq, ev.ts_ns
                     );
                 }
+                ips_c11_t2_pending_prefix_inc(st, ev.can_id, pay);
                 IpsStage2Job job;
                 job.frame_seq = ev.frame_seq;
                 job.ts_ns = ev.ts_ns;
                 job.payload_u64 = ev.payload_u64;
                 job.can_id = ev.can_id;
-                job.prefix_flagged_s1 = ev.prefix_flagged_s1;
+                job.src_mask = ev.src_mask;
                 job.from_suffix_div = (ev.event_type == IPS_EVT_SUFFIX_DIVERGENCE) ? 1u : 0u;
                 /* Because T1 reserved slot <= Q_max and ring_t2_to_t3 cap >= 2*Q_max, push MUST succeed */
                 if (!ips_spsc_push(&st->ring_t2_to_t3, &job)) {
+                    ips_c11_t2_pending_prefix_dec_and_clear(st, ev.can_id, pay);
                     ips_c11_release_stage2_slot(st);
                     st->stage2_queue_drops++;
                 }
@@ -277,6 +281,49 @@ static void test_uses_left_quota_and_clock_second_chance(void) {
     printf("[PASS] test_uses_left_quota_and_clock_second_chance\n");
 }
 
+static void test_generation_bound_quota_and_c11_contracts(void) {
+    IpsC11State *st = ips_c11_create(4u, 4u, 4u, 4u, 64u);
+    assert(st != NULL);
+
+    /* 1. Generation-bound uses_rem: mismatched generation MUST abort CAS & signal contended=1! */
+    uint8_t p[8] = {0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 1, 2, 3};
+    ips_c11_t2_insert_block_full(st, 0x155u, p, 1000000ULL, 1u, 5u, 100ULL);
+    ips_c11_test_bump_uses_generation(st, 2, 0x155u, p);
+    IpsLookupResult r_gen = ips_c11_lookup_block_full(st, 0x155u, p, 200ULL);
+    assert(r_gen.hit == 0u && r_gen.contended == 1u);
+
+    /* 2. C11 explicit src_mask contract parity with Python */
+    assert(ips_c11_may_admit_block_prefix(IPS_SRC_L0_STATIC) == 1);
+    assert(ips_c11_may_admit_block_prefix(IPS_SRC_UNSEEN_ID) == 1);
+    assert(ips_c11_may_admit_block_prefix(IPS_SRC_R_DT) == 0);
+    assert(ips_c11_may_admit_block_prefix(IPS_SRC_R_L2) == 0);
+    assert(ips_c11_may_admit_block_prefix(IPS_SRC_SUFFIX_DIV) == 0);
+    assert(ips_c11_may_admit_block_prefix(IPS_SRC_SHADOW_ADMIT) == 0);
+    assert(ips_c11_may_admit_block_prefix((uint8_t)(IPS_SRC_L0_STATIC | IPS_SRC_R_DT)) == 0);
+
+    /* 3. C11 T2 per-prefix pending counter keeps quarantine active until ALL jobs finish */
+    ips_c11_t2_set_quarantine(st, 0x155u, p, IPS_C1_PENDING_SUFFIX, 1000000ULL, 1u, 100ULL);
+    assert(ips_c11_t2_pending_prefix_inc(st, 0x155u, p) == 1u);
+    assert(ips_c11_t2_pending_prefix_inc(st, 0x155u, p) == 2u);
+    assert(ips_c11_t2_pending_prefix_dec_and_clear(st, 0x155u, p) == 1u);
+    assert(ips_c11_lookup_quarantine(st, 0x155u, p, 200ULL).hit == 1u); /* Still active! */
+    assert(ips_c11_t2_pending_prefix_dec_and_clear(st, 0x155u, p) == 0u);
+    assert(ips_c11_lookup_quarantine(st, 0x155u, p, 200ULL).hit == 0u); /* Now cleared! */
+
+    /* 4. T1LocalQuarantine capacity >= 64 (actually 128) holds 80 distinct active prefixes safely */
+    for (uint16_t k = 0; k < 80u; k++) {
+        uint8_t pk[5] = {(uint8_t)k, 1, 2, 3, 4};
+        ips_c11_t1_quarantine_add(st, 0x200u, pk, 1000000ULL);
+    }
+    for (uint16_t k = 0; k < 80u; k++) {
+        uint8_t pk[5] = {(uint8_t)k, 1, 2, 3, 4};
+        assert(ips_c11_t1_quarantine_check(st, 0x200u, pk, 500ULL) == 1);
+    }
+
+    ips_c11_destroy(st);
+    printf("[PASS] test_generation_bound_quota_and_c11_contracts\n");
+}
+
 static void test_3thread_spsc_concurrency_stress(void) {
     /* Use tight Q_max = 8 and heavier T3 compute spin to PROVE real saturation + atomic slot cap! */
     const uint32_t q_max = 8u;
@@ -345,7 +392,7 @@ static void test_3thread_spsc_concurrency_stress(void) {
         ev.ts_ns = now_ns;
         ev.can_id = cid;
         ev.payload_u64 = ips_pack_payload64(pay);
-        ev.prefix_flagged_s1 = 0u;
+        ev.src_mask = IPS_SRC_NONE;
 
         if (!in_quar && r_allow.hit) {
             ctx.t1_allow_hits++;
@@ -356,6 +403,7 @@ static void test_3thread_spsc_concurrency_stress(void) {
                     ctx.t1_fail_closed++;
                     continue;
                 }
+                ev.src_mask = IPS_SRC_SUFFIX_DIV;
                 ev.event_type = IPS_EVT_SUFFIX_DIVERGENCE;
             } else {
                 ev.event_type = IPS_EVT_DIRECT_ALLOW;
@@ -365,6 +413,7 @@ static void test_3thread_spsc_concurrency_stress(void) {
                 ctx.t1_fail_closed++;
                 continue;
             }
+            ev.src_mask = in_quar ? IPS_SRC_SUFFIX_DIV : IPS_SRC_R_DT;
             ev.event_type = IPS_EVT_SOFT_SUSPECT;
         } else {
             ev.event_type = IPS_EVT_DIRECT_ALLOW;
@@ -405,6 +454,7 @@ static void test_3thread_spsc_concurrency_stress(void) {
 int main(void) {
     test_exact_75bit_no_hash_collision_false_positive();
     test_uses_left_quota_and_clock_second_chance();
+    test_generation_bound_quota_and_c11_contracts();
     test_triple_buffer_incremental_authoritative_state();
     test_3thread_spsc_concurrency_stress();
     printf("ALL C11 CONCURRENCY & CACHE TESTS PASSED.\n");

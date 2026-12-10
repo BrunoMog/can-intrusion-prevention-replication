@@ -440,6 +440,8 @@ class Marco1IntegratedPolicy:
         enable_shadow_allow_admission: bool = True,
         allow_l1_payload_hard_block: bool = False,
         exec_d4_sampler: Optional[Callable[[], int]] = None,
+        exec_l1_sampler: Optional[Callable[[], int]] = None,
+        exec_cache_sampler: Optional[Callable[[], int]] = None,
     ) -> None:
         self.art = artifacts
         self.q0 = artifacts.qmodel_l0
@@ -451,6 +453,8 @@ class Marco1IntegratedPolicy:
         self.enable_shadow_allow_admission = bool(enable_shadow_allow_admission)
         self.allow_l1_payload_hard_block = bool(allow_l1_payload_hard_block)
         self.exec_d4_sampler = exec_d4_sampler
+        self.exec_l1_sampler = exec_l1_sampler
+        self.exec_cache_sampler = exec_cache_sampler
 
         self._buf5 = np.empty(5, dtype=np.uint8)
         self._buf5_ptr = self._buf5.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
@@ -490,6 +494,16 @@ class Marco1IntegratedPolicy:
             return int(self.exec_d4_sampler())
         return int(self.cfg.sim_exec_d4_ns)
 
+    def _sample_l1_ns(self) -> int:
+        if self.exec_l1_sampler is not None:
+            return int(self.exec_l1_sampler())
+        return self.sim_exec_l1_ns
+
+    def _sample_cache_ns(self) -> int:
+        if self.exec_cache_sampler is not None:
+            return int(self.exec_cache_sampler())
+        return int(self.cfg.sim_exec_d7_ns)
+
     def warmup_from_trace(self, trace_tail_ids: np.ndarray, trace_tail_ts: np.ndarray, trace_tail_pay: np.ndarray) -> None:
         """Warm up temporal Triple Buffers strictly from the tail of Bloco 2 before Bloco 3 starts."""
         for i in range(len(trace_tail_ids)):
@@ -522,11 +536,10 @@ class Marco1IntegratedPolicy:
                 # Never insert an accelerated-cadence suspect into Cache2_ALLOW
                 if not from_cad:
                     self.caches.t2_insert_allow(cid, p8, done_t + self.cfg.allow_ttl_ns, seq, 64, done_t)
-                # Shadow-admission frames already committed temporal state at EOF; avoid duplicate skip
-                if not from_shadow:
-                    slot = self.l1.id_to_slot.get(cid, -1)
-                    if slot >= 0 and not self.caches.t2_commit_temporal(slot, seq, done_t, p8):
-                        self.late_s2_state_skips += 1
+                # Commit temporal state STRICTLY AFTER Stage-2 validation (including Shadow-Admission!)
+                slot = self.l1.id_to_slot.get(cid, -1)
+                if slot >= 0 and not self.caches.t2_commit_temporal(slot, seq, done_t, p8):
+                    self.late_s2_state_skips += 1
             else:
                 # Shadow-admission jobs require high-confidence anomaly (e.g. S2_DOMAIN_VIOL = -0.50)
                 # to admit into Cache2_BLOCK_FULL, preventing marginal iForest_8B FPs from blocking!
@@ -667,7 +680,7 @@ class Marco1IntegratedPolicy:
         if z_unseen >= L1_ZONE_SOFT:
             self._cur_src_mask |= SRC_UNSEEN_ID
 
-        exec_ns = self._sample_d4_ns() + self.sim_exec_l1_ns
+        exec_ns = self._sample_d4_ns() + self._sample_l1_ns() + self._sample_cache_ns()
         z_max = max(z0, z1, z_unseen)
 
         if z_max == L1_ZONE_HARD:
@@ -747,19 +760,21 @@ class Marco1IntegratedPolicy:
             self._enqueue_stage2(ts_ns=now, seq=seq, cid=cid, p8=p8, src_mask=self._cur_src_mask)
             return
 
-        slot = self.l1.id_to_slot.get(cid, -1)
-        if slot >= 0 and not self.caches.t2_commit_temporal(slot, seq, now, p8):
-            self.late_s2_state_skips += 1
-
-        # Best-effort Stage-2-validated shadow admission into Cache2_ALLOW for clean misses
-        # (only when queue < 50% full -> never competes with priority suspects or triggers Fail-Closed!)
+        # Best-effort Stage-2-validated shadow admission into Cache2_ALLOW for clean misses:
+        # Defer temporal state commit until Stage 2 confirms is_anom == 0 (zero state contamination!)
         if (
             self.enable_shadow_allow_admission
             and not self._cur_allow_hit
             and info.b1_decision == Decision.ALLOW
             and len(self._s2_heap) < (self.cfg.stage2_q_max // 2)
         ):
-            self._enqueue_stage2(ts_ns=now, seq=seq, cid=cid, p8=p8, src_mask=SRC_SHADOW_ADMIT)
+            if self._enqueue_stage2(ts_ns=now, seq=seq, cid=cid, p8=p8, src_mask=SRC_SHADOW_ADMIT):
+                return
+
+        # Clean validated Cache2_ALLOW hit (or shadow skipped under high queue load) -> commit immediately
+        slot = self.l1.id_to_slot.get(cid, -1)
+        if slot >= 0 and not self.caches.t2_commit_temporal(slot, seq, now, p8):
+            self.late_s2_state_skips += 1
 
     def on_wire_abort(self, frame_seq: int, ts_ns: int, can_id: int, aborted_at: str) -> None:
         pass
