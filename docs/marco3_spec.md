@@ -69,23 +69,24 @@ Sem alterar o particionamento global do projeto (`Bloco 1` $\le$ `Bloco 2` $\le$
      T_{\max}(m) = \min\!\Big(T_{\text{cap}},\; \max\!\big(T_{\min},\; \kappa \cdot \mu_{\Delta t, m}\big)\Big), \quad \kappa = 5,\; T_{\min} = 100\,\text{ms},\; T_{\text{cap}} = 1000\,\text{ms}
      $$
 
-   * Seleciona os até `16` IDs parceiros distintos com maior $\max_{b' \in \text{active}(m)} |r(x_{i,b}, x_{m,b'})| \ge 0{,}35$ em `B1_fit`.
+   * Seleciona os até `16` IDs parceiros distintos com maior $\max_{b' \in \text{active}(m)} |r(x_{i,b}, x_{m,b'})| \ge 0{,}60$ em `B1_fit`, aplicando em seguida **poda de parceiros não-estacionários em `B1_select`** (mantendo apenas parceiros cujo preditor Ridge individual atinge $R^2_{\text{select}}(p) \ge 0{,}50$, descartando sinais térmicos/monotônicos em deriva sem tocar no Bloco 3).
 2. **Controle contra correlações espúrias por múltiplas comparações (em `B1_select`):**
    * Para cada par candidato `(ID i, byte b)`, após obter a predição $\hat{y}^{\text{cross}}_{i,t,b}$ em `B1_select`, aplica-se um **teste de permutação circular em blocos (*circular block shift*)** preservando integralmente a autocorrelação das séries: executam-se $B = 200$ deslocamentos circulares aleatórios determinísticos (`seed = 42`) da série predita $\hat{y}$ com deslocamento mínimo correspondente a $\ge 5\,\text{s}$ (respeitando `min_shift <= N/4`), calculando ${R^2_{\text{perm}}}^{(k)}$.
    * O valor-p empírico é $p_{\text{block}} = \frac{1 + \sum_{k=1}^{B} \mathbb{I}[{R^2_{\text{perm}}}^{(k)} \ge R^2_{\text{select}}]}{B + 1}$.
-3. **Ativação de `l3_active_mask` (em `B1_select`, independente de `B1_cal`):**
+3. **Ativação de `l3_active_mask` (em `B1_select` + guarda de estacionariedade no `Bloco 2`, independente de `B1_cal`):**
    * O bit $b \in \{0..4\}$ de `l3_active_mask(i)` é ativado (`1`) **se e somente se**:
 
      $$
      R^2_{\text{select}}(i, b) \ge 0{,}70 \;\land\; p_{\text{block}}(i, b) < 0{,}01 \;\land\; \text{span}_{\text{select}}(i, b) \ge 10 \;\land\; Q_{0.99}^{\text{select}}(|e|) \le 0{,}35 \cdot \text{span}_{\text{select}}(i, b)
      $$
 
+     além do **guarda de estacionariedade no `Bloco 2`** (rejeitando bytes com deriva térmica/covariada monotônica onde $Q_{0.95}^{\text{Bloco 2}}(|e|) > 0{,}35 \cdot \text{span}_{\text{select}}$ ou $R^2_{\text{Bloco 2}} < 0{,}50$ em trechos não-planos, sem jamais consultar o Bloco 3).
    * `L3_calibrated(i) = 1` se e somente se `l3_active_mask(i) != 0`.
-4. **Escala robusta e limiares calibrados (estritamente em `B1_cal` e `Bloco 2`):**
+4. **Escala robusta e limiares calibrados (estritamente em `B1_cal` e `Bloco 2`, piso alinhado ao Marco 2):**
    * Escala por byte (em `B1_cal`):
 
      $$
-     \sigma_{\text{L3}, i, b} = \max\!\Big(1{,}4826 \cdot \text{MAD}(|e_{\text{B1-cal}, i, b}|),\; 0{,}5 \cdot Q_{0.95}(|e_{\text{B1-cal}, i, b}|),\; 1{,}0\Big)
+     \sigma_{\text{L3}, i, b} = \max\!\Big(1{,}4826 \cdot \text{MAD}(|e_{\text{B1-cal}, i, b}|),\; 0{,}5 \cdot Q_{0.95}(|e_{\text{B1-cal}, i, b}|),\; 0{,}5\Big)
      $$
 
    * Escore padronizado no 5º byte (Fase B1):
@@ -97,7 +98,7 @@ Sem alterar o particionamento global do projeto (`Bloco 1` $\le$ `Bloco 2` $\le$
    * Limiares finais (`SOFT_SUSPECT` $\alpha_{\text{L3}} = 0{,}005$, Estágio 2 $\alpha_{\text{S2}} = 0{,}001$):
 
      $$
-     \tau_{\text{L3,soft}}(i) = \max\!\Big(Q_{0.995}^{\text{B1-cal}}(R_{\text{L3}}),\; Q_{0.995}^{\text{Bloco 2}}(R_{\text{L3}}),\; 3{,}0\Big)
+     \tau_{\text{L3,soft}}(i) = \max\!\Big(Q_{0.995}^{\text{B1-cal}}(R_{\text{L3}}),\; Q_{0.995}^{\text{Bloco 2}}(R_{\text{L3}}),\; 2{,}0\Big)
      $$
 
      $$
@@ -139,7 +140,7 @@ Para um ID-alvo calibrado $i$ com até $K_i \le M_{\text{ctx}} = 16$ parceiros s
    * **Semente única:** `rng = np.random.default_rng(42)` em todas as inicializações, embaralhamentos de mini-batches e máscaras de dropout.
    * **Inicialização exata:**
      * $W_{V,i,p} \in \mathbb{R}^{5 \times 8}, b_{V,i,p} \in \mathbb{R}^5$: solução fechada Ridge ($\lambda_{\text{init}} = 10{,}0$) por parceiro individual $p$ sobre amostras válidas de `B1_fit`.
-     * $W_{K,\text{shared}} \in \mathbb{R}^{16 \times 8} \sim \mathcal{N}(0, 0{,}1^2)$, $b_{K,\text{shared}} = \mathbf{0}$; $q_{i,h} \in \mathbb{R}^{8} \sim \mathcal{N}(0, 0{,}1^2)$; $a_{i,h,p} = 0$; $\theta_{i,b} = 0$ ($g_{i,b} = 0{,}5$); $\tilde{\gamma}_{i,h} = -1{,}0$ ($\gamma_{i,h} = \log(1 + e^{-1}) \approx 0{,}3133 > 0$).
+     * $W_{K,\text{shared}} \in \mathbb{R}^{16 \times 8} \sim \mathcal{N}(0, 0{,}1^2)$, $b_{K,\text{shared}} = \mathbf{0}$; $q_{i,h} \in \mathbb{R}^{8} \sim \mathcal{N}(0, 0{,}1^2)$; $a_{i,h,p}$ inicializado pelo *prior* log-precisão do Ridge em `B1_fit` ($a_{i,h,p} = -0{,}5\log(\text{nMSE}_{i,p} + 0{,}02)$ centralizado pelo máximo); $\theta_{i,b} = 0$ ($g_{i,b} = 0{,}5$); $\tilde{\gamma}_{i,h} = -1{,}0$ ($\gamma_{i,h} = \log(1 + e^{-1}) \approx 0{,}3133 > 0$).
    * **Função objetivo (agregação balanceada entre IDs e bytes ativos):**
      * Seja $B_i \subseteq \{0..4\}$ o conjunto de bytes candidatos (`SMOOTH`/`WRAP` com `span >= 10, std >= 2` em `B1_fit`) e $\sigma_{0,i,b} = \max(\text{std}_{\text{B1-fit}}(x_{i,b}), 1{,}0)$.
      * Para cada mini-batch $S_i$ do ID $i$:
@@ -263,7 +264,7 @@ typedef struct {
 2. **Fase B1 (`on_phase_b1`, após `D4`):**
    * Calcula $R_{\text{L3}}$ em C ($\mathcal{O}(1)$) sobre `l3_active_mask`.
    * **Anti-*Latch-Up* absoluto:** `R_L3 > tau_L3_soft` **nunca** dispara `BLOCK_D4` no 1º quadro.
-   * **Guarda temporário com *gating* ao vivo:** se o ID possui guarda Cross-ID ativo (`ts_ns <= _id_l3_guard_until_ns[cid]`) **E** o quadro atual ainda viola `R_L3 > tau_L3_soft`, dispara **`BLOCK_D4`** (`reason = "L3_CROSSID_GUARD_BLOCK"`). No primeiro quadro benigno coerente (`R_L3 <= tau_L3_soft`), o quadro passa imediatamente com **`ALLOW`** e limpa o guarda (autorrecuperação instantânea, zero *latch-up*).
+   * **Guarda temporário com *gating* ao vivo e renovação deslizante:** se o ID possui guarda Cross-ID ativo (`ts_ns <= _id_l3_guard_until_ns[cid]`) **E** o quadro atual ainda viola `R_L3 > tau_L3_soft`, dispara **`BLOCK_D4`** (`reason = "L3_CROSSID_GUARD_BLOCK"`) renovando o TTL deslizante enquanto a violação ao vivo persistir. No primeiro quadro benigno coerente (`R_L3 <= tau_L3_soft`), o quadro passa imediatamente com **`ALLOW`** e limpa o guarda (autorrecuperação instantânea, zero *latch-up*).
    * Caso contrário (`R_L3 > tau_L3_soft` sem guarda), encaminha como **`SOFT_SUSPECT`** com `src_mask |= SRC_R_L3`, anexando o `L3CausalSnapshot` imutável ao job da fila $Q_{\max}$.
 3. **Confirmação no Estágio 2 com janela adaptativa à cadência (evita expiração em IDs de `250 ms`!):**
    * O Estágio 2 executa `iForest_8B` + envelope + `AR8` **mais** o confirmador causal Cross-ID usando exclusivamente `L3CausalSnapshot`: se `l3_available == 1` e `r_l3_prefix > tau_l3_s2` (ou `r_l3_prefix > tau_l3_soft` sob confirmação `k_confirm = 2`), retorna `(is_anom = 1, reason = "S2_L3_CROSSID")`.

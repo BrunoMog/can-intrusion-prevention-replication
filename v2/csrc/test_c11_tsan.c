@@ -1,6 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "ips_caches_c11.h"
+#include "level3_cross_id.h"
+#include <math.h>
 
 #include <assert.h>
 #include <pthread.h>
@@ -464,12 +466,261 @@ static void test_3thread_spsc_concurrency_stress(void) {
     ips_c11_destroy(st);
 }
 
+/* ============================================================================
+ * T1: Marco 3 C11 Lock-Free PerIdKvTripleBuf + Single-Writer suspect_masked
+ *     + Immutable L3CausalSnapshot under 3 Real POSIX Threads (TSan/ASan)
+ * ============================================================================ */
+
+typedef struct {
+    Level3Engine    *eng_attn;
+    Level3Engine    *eng_fifo;
+    IpsSpscRing      ring_t1_to_t2;
+    IpsSpscRing      ring_t2_to_t3;
+    IpsSpscRing      ring_t3_to_t2;
+    _Atomic int      t1_done;
+    _Atomic int      t2_done;
+    uint64_t         t1_evals;
+    uint64_t         t1_avail;
+    uint64_t         t1_nan_errors;
+    uint64_t         t2_commits;
+    uint64_t         t2_mono_rejects;
+    uint64_t         t3_verdicts;
+} L3StressCtx;
+
+typedef struct {
+    uint64_t         seq;
+    uint64_t         ts_ns;
+    int32_t          slot;
+    uint8_t          payload[8];
+    uint8_t          is_suspect;
+    L3CausalSnapshot snap;
+} L3StressMsg;
+
+static void *l3_thread3_stage2(void *arg) {
+    L3StressCtx *c = (L3StressCtx *)arg;
+    L3StressMsg msg;
+    while (1) {
+        if (ips_spsc_pop(&c->ring_t2_to_t3, &msg)) {
+            /* Stage 2 inspects ONLY immutable `msg.snap` — NEVER touches PerIdKVCache! */
+            assert(!isnan(msg.snap.r_l3_prefix) && !isinf(msg.snap.r_l3_prefix));
+            c->t3_verdicts++;
+            while (!ips_spsc_push(&c->ring_t3_to_t2, &msg)) {
+                sched_yield();
+            }
+            continue;
+        }
+        if (atomic_load_explicit(&c->t2_done, memory_order_acquire)) {
+            if (!ips_spsc_pop(&c->ring_t2_to_t3, &msg)) break;
+            c->t3_verdicts++;
+            while (!ips_spsc_push(&c->ring_t3_to_t2, &msg)) {
+                sched_yield();
+            }
+        } else {
+            sched_yield();
+        }
+    }
+    return NULL;
+}
+
+static void *l3_thread2_state(void *arg) {
+    L3StressCtx *c = (L3StressCtx *)arg;
+    L3StressMsg ev, vd;
+    while (1) {
+        int work = 0;
+        while (ips_spsc_pop(&c->ring_t3_to_t2, &vd)) {
+            work = 1;
+            /* Sole writer: benign Stage-2 approval clears suspect_masked and commits KV */
+            int ok = level3_t2_commit_kv(c->eng_attn, vd.slot, vd.seq, vd.ts_ns, vd.payload, 1u);
+            level3_t2_commit_kv(c->eng_fifo, vd.slot, vd.seq, vd.ts_ns, vd.payload, 1u);
+            if (ok) c->t2_commits++;
+            else c->t2_mono_rejects++;
+        }
+        while (ips_spsc_pop(&c->ring_t1_to_t2, &ev)) {
+            work = 1;
+            if (ev.is_suspect) {
+                /* Sole writer: Thread 2 sets suspect_masked=1 and forwards snapshot to Thread 3 */
+                level3_t2_set_suspect_mask(c->eng_attn, ev.slot, 1u);
+                level3_t2_set_suspect_mask(c->eng_fifo, ev.slot, 1u);
+                if (!ips_spsc_push(&c->ring_t2_to_t3, &ev)) {
+                    /* Non-blocking drop recovery: clear suspect mask so no leak */
+                    level3_t2_set_suspect_mask(c->eng_attn, ev.slot, 0u);
+                    level3_t2_set_suspect_mask(c->eng_fifo, ev.slot, 0u);
+                }
+            } else {
+                int ok = level3_t2_commit_kv(c->eng_attn, ev.slot, ev.seq, ev.ts_ns, ev.payload, 1u);
+                level3_t2_commit_kv(c->eng_fifo, ev.slot, ev.seq, ev.ts_ns, ev.payload, 1u);
+                if (ok) c->t2_commits++;
+                else c->t2_mono_rejects++;
+            }
+        }
+        if (!work) {
+            if (atomic_load_explicit(&c->t1_done, memory_order_acquire)) {
+                int r12_empty = (atomic_load_explicit(&c->ring_t1_to_t2.head, memory_order_acquire)
+                                 == atomic_load_explicit(&c->ring_t1_to_t2.tail, memory_order_acquire));
+                int r32_empty = (atomic_load_explicit(&c->ring_t3_to_t2.head, memory_order_acquire)
+                                 == atomic_load_explicit(&c->ring_t3_to_t2.tail, memory_order_acquire));
+                if (r12_empty && r32_empty) {
+                    break;
+                }
+            }
+            sched_yield();
+        }
+    }
+    atomic_store_explicit(&c->t2_done, 1, memory_order_release);
+    return NULL;
+}
+
+static void setup_l3_stress_engine(Level3Engine *eng) {
+    float mu[8] = {10, 20, 30, 40, 50, 60, 70, 80};
+    float inv_std[8] = {0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f};
+    for (int s = 0; s < 16; s++) {
+        level3_set_slot_stats(eng, s, mu, inv_std, 500000000ULL);
+    }
+    float W_K[L3_KEY_DIM * 8];
+    float b_K[L3_KEY_DIM];
+    for (int i = 0; i < (int)(L3_KEY_DIM * 8); i++) W_K[i] = 0.05f * (float)((i % 5) - 2);
+    for (int i = 0; i < (int)L3_KEY_DIM; i++) b_K[i] = 0.01f * (float)i;
+    level3_set_shared_key(eng, W_K, b_K);
+
+    uint16_t partners[4] = {1u, 2u, 3u, 4u};
+    float q[2 * 8];
+    float a_b[2 * 16];
+    float gam[2] = {0.3f, 0.5f};
+    float hg[5] = {0.5f, 0.5f, 0.5f, 0.5f, 0.5f};
+    float W_V[16 * 5 * 8];
+    float b_V[16 * 5];
+    memset(a_b, 0, sizeof(a_b));
+    memset(W_V, 0, sizeof(W_V));
+    memset(b_V, 0, sizeof(b_V));
+    for (int i = 0; i < 16; i++) q[i] = 0.1f;
+    for (int p = 0; p < 4; p++) {
+        for (int b = 0; b < 5; b++) {
+            W_V[(p * 5 + b) * 8 + b] = 10.0f;
+            b_V[p * 5 + b] = mu[b];
+        }
+    }
+    float sig[5] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    level3_set_attn_weights(eng, 0, partners, 4u, q, a_b, gam, hg, W_V, b_V);
+    level3_set_id_cal(eng, 0, sig, 3.0f, 4.0f, 0x1Fu);
+}
+
+static void test_c11_kv_triple_buffer_tsan_asan(void) {
+    Level3Engine *eng_attn = level3_create(L3_VAR_ATTN, 8u, 0.5f);
+    Level3Engine *eng_fifo = level3_create(L3_VAR_ATTN_FIFO, 8u, 0.5f);
+    assert(eng_attn != NULL && eng_fifo != NULL);
+    setup_l3_stress_engine(eng_attn);
+    setup_l3_stress_engine(eng_fifo);
+
+    /* Warm up partner slots 1..4 deterministically before starting concurrent threads */
+    for (int s = 1; s <= 4; s++) {
+        uint8_t wp[8] = {10, 20, 30, 40, 50, 60, 70, 80};
+        level3_t2_commit_kv(eng_attn, s, (uint64_t)s, 100000ULL * (uint64_t)s, wp, 1u);
+        level3_t2_commit_kv(eng_fifo, s, (uint64_t)s, 100000ULL * (uint64_t)s, wp, 1u);
+    }
+
+    L3StressCtx c;
+    memset(&c, 0, sizeof(c));
+    c.eng_attn = eng_attn;
+    c.eng_fifo = eng_fifo;
+    atomic_init(&c.t1_done, 0);
+    atomic_init(&c.t2_done, 0);
+
+    L3StressMsg buf12[256], buf23[256], buf32[256];
+    IpsSpscRing *rings[3] = {&c.ring_t1_to_t2, &c.ring_t2_to_t3, &c.ring_t3_to_t2};
+    void *bufs[3] = {buf12, buf23, buf32};
+    for (int i = 0; i < 3; i++) {
+        rings[i]->cap = 256u;
+        rings[i]->mask = 255u;
+        atomic_init(&rings[i]->head, 0u);
+        atomic_init(&rings[i]->tail, 0u);
+        rings[i]->items = bufs[i];
+        rings[i]->elem_size = sizeof(L3StressMsg);
+    }
+
+    pthread_t th2, th3;
+    assert(pthread_create(&th2, NULL, l3_thread2_state, &c) == 0);
+    assert(pthread_create(&th3, NULL, l3_thread3_stage2, &c) == 0);
+
+    for (uint64_t f = 10u; f <= 80009u; f++) {
+        int32_t sl = (int32_t)(f % 6u);
+        uint64_t t_ns = f * 1000000ULL;
+        if ((f & 511u) == 0u) sched_yield();
+        uint8_t pay[8] = {
+            (uint8_t)(10 + (f & 31u)), (uint8_t)(20 + (f & 15u)), 30, 40, 50, 60, 70, 80
+        };
+
+        if (sl == 0) {
+            L3PhaseAResult ra = level3_eval_phase_a(eng_attn, 0, f, t_ns);
+            L3PhaseAResult rf = level3_eval_phase_a(eng_fifo, 0, f, t_ns);
+            L3PhaseB1Result rb = level3_eval_phase_b1(eng_attn, 0, 0x0C9u, f, pay, &ra);
+            c.t1_evals++;
+            if (ra.l3_available) c.t1_avail++;
+            if (isnan(ra.pred_l3[0]) || isnan(rf.pred_l3[0]) || isnan(rb.r_l3)) {
+                c.t1_nan_errors++;
+            }
+            L3StressMsg ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.seq = f;
+            ev.ts_ns = t_ns;
+            ev.slot = 0;
+            memcpy(ev.payload, pay, 8u);
+            ev.is_suspect = (f % 40u == 0u) ? 1u : 0u;
+            ev.snap = rb.snapshot;
+            if (ev.is_suspect) {
+                level3_t1_set_local_suspect(eng_attn, 0, t_ns + 2000000ULL);
+            } else {
+                level3_t1_set_local_suspect(eng_attn, 0, 0ULL);
+            }
+            (void)ips_spsc_push(&c.ring_t1_to_t2, &ev);
+        } else {
+            L3StressMsg ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.seq = f;
+            ev.ts_ns = t_ns;
+            ev.slot = sl;
+            memcpy(ev.payload, pay, 8u);
+            ev.is_suspect = (f % 97u == 0u) ? 1u : 0u;
+            if (ev.is_suspect) {
+                level3_t1_set_local_suspect(eng_attn, sl, t_ns + 2000000ULL);
+            } else {
+                level3_t1_set_local_suspect(eng_attn, sl, 0ULL);
+            }
+            (void)ips_spsc_push(&c.ring_t1_to_t2, &ev);
+        }
+    }
+
+    atomic_store_explicit(&c.t1_done, 1, memory_order_release);
+    pthread_join(th2, NULL);
+    pthread_join(th3, NULL);
+
+    assert(c.t1_nan_errors == 0u);
+    assert(c.t1_evals > 10000u);
+    assert(c.t1_avail > 0u);
+    assert(c.t2_commits > 0u);
+    printf(
+        "[PASS] test_c11_kv_triple_buffer_tsan_asan: evals=%lu, avail=%lu, nan_errors=%lu, "
+        "t2_commits=%lu, mono_rejects=%lu, t3_verdicts=%lu, attn_mem=%.1f KB, fifo_mem=%.1f KB\n",
+        (unsigned long)c.t1_evals,
+        (unsigned long)c.t1_avail,
+        (unsigned long)c.t1_nan_errors,
+        (unsigned long)c.t2_commits,
+        (unsigned long)c.t2_mono_rejects,
+        (unsigned long)c.t3_verdicts,
+        (double)level3_memory_bytes(eng_attn) / 1024.0,
+        (double)level3_memory_bytes(eng_fifo) / 1024.0
+    );
+
+    level3_destroy(eng_attn);
+    level3_destroy(eng_fifo);
+}
+
 int main(void) {
     test_exact_75bit_no_hash_collision_false_positive();
     test_uses_left_quota_and_clock_second_chance();
     test_generation_bound_quota_and_c11_contracts();
     test_triple_buffer_incremental_authoritative_state();
     test_3thread_spsc_concurrency_stress();
+    test_c11_kv_triple_buffer_tsan_asan();
     printf("ALL C11 CONCURRENCY & CACHE TESTS PASSED.\n");
     return 0;
 }

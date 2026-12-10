@@ -29,6 +29,7 @@ TEST_SUITES: List[str] = [
     "test_step2b_level2.py",
     "test_step2c_level2_policy.py",
     "test_audit_contracts.py",
+    "test_marco3_contracts.py",
 ]
 
 
