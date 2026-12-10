@@ -1,11 +1,11 @@
 {
-  "generated_at_utc": "2026-12-10T17:22:04Z",
+  "generated_at_utc": "2026-12-10T18:15:15Z",
   "python_executable": "/home/bruno/venvs/cin0114_venv/bin/python",
   "all_passed": true,
   "suites": {
     "test_level0_parity.py": {
       "exit_code": 0,
-      "duration_s": 12.108,
+      "duration_s": 12.176,
       "passed": true,
       "stdout_lines": [
         "=== TWO-PART VERIFICATION ON PERSISTED STAGE-1 (5F) MODELS ===",
@@ -20,13 +20,13 @@
         "test_synthetic_exhaustive_256_bytes_exact_branch_parity (__main__.TestLevel0QuantizedIForest.test_synthetic_exhaustive_256_bytes_exact_branch_parity)",
         "Exhaustively test all 256 byte values on synthetic trees, incl. exact boundary thresholds. ... ok",
         "----------------------------------------------------------------------",
-        "Ran 2 tests in 10.268s",
+        "Ran 2 tests in 10.335s",
         "OK"
       ]
     },
     "test_sim_v2.py": {
       "exit_code": 0,
-      "duration_s": 4.247,
+      "duration_s": 4.23,
       "passed": true,
       "stdout_lines": [],
       "stderr_lines": [
@@ -41,20 +41,20 @@
         "test_shadow_verify_separates_ffe_and_subsequent_burst_prevention (__main__.TestCanSimulatorV2.test_shadow_verify_separates_ffe_and_subsequent_burst_prevention)",
         "Mode B lets frame 1 pass (FFE=1) and blocks frames 2..5 of the burst (subseq=100%). ... ok",
         "----------------------------------------------------------------------",
-        "Ran 5 tests in 3.996s",
+        "Ran 5 tests in 3.992s",
         "OK"
       ]
     },
     "test_step1c_caches.py": {
       "exit_code": 0,
-      "duration_s": 0.289,
+      "duration_s": 0.301,
       "passed": true,
       "stdout_lines": [
         "=== C11 LOCK-FREE LOOKUP LATENCY (mem=101.4 KB, n=20000) ===",
-        "  Cache2_ALLOW (51b)            : P50= 80.0 ns | P99= 103.0 ns | P99.9=  317.1 ns",
-        "  Cache2_BLOCK_PREFIX (51b)     : P50= 78.0 ns | P99=  96.0 ns | P99.9=  268.0 ns",
-        "  Cache2_BLOCK_FULL (75b exact) : P50= 75.0 ns | P99=  97.0 ns | P99.9=  148.0 ns",
-        "  CanIdTripleBuf (SPSC read)    : P50= 28.0 ns | P99=  38.0 ns | P99.9=  133.0 ns"
+        "  Cache2_ALLOW (51b)            : P50= 80.0 ns | P99= 103.0 ns | P99.9=  117.0 ns",
+        "  Cache2_BLOCK_PREFIX (51b)     : P50= 64.0 ns | P99=  80.0 ns | P99.9=  139.0 ns",
+        "  Cache2_BLOCK_FULL (75b exact) : P50= 62.0 ns | P99= 105.0 ns | P99.9=  338.0 ns",
+        "  CanIdTripleBuf (SPSC read)    : P50= 24.0 ns | P99=  35.0 ns | P99.9=   67.0 ns"
       ],
       "stderr_lines": [
         "test_anti_poisoning_margin_and_short_ttl_on_block_full (__main__.TestStep1cThreeCaches.test_anti_poisoning_margin_and_short_ttl_on_block_full)",
@@ -66,17 +66,17 @@
         "test_uniform_fail_closed_on_phase_b1_and_phase_b2_saturation (__main__.TestStep1cThreeCaches.test_uniform_fail_closed_on_phase_b1_and_phase_b2_saturation)",
         "When Q_max is full, both Phase B1 SOFT_SUSPECT and Phase B2 suffix divergence Fail-Closed. ... ok",
         "----------------------------------------------------------------------",
-        "Ran 4 tests in 0.041s",
+        "Ran 4 tests in 0.040s",
         "OK"
       ]
     },
     "test_step1d_level1.py": {
       "exit_code": 0,
-      "duration_s": 1.83,
+      "duration_s": 1.817,
       "passed": true,
       "stdout_lines": [
         "=== LEVEL 1 CAUSAL C LATENCY (Phase A + Phase B1, mem=14.3 KB, n=30000) ===",
-        "  P50=120.0 ns | P95=126.0 ns | P99= 130.0 ns | P99.9=  205.0 ns"
+        "  P50=112.0 ns | P95=125.0 ns | P99= 129.0 ns | P99.9=  168.0 ns"
       ],
       "stderr_lines": [
         "test_cadence_guard_unilateral_and_capped_g_eff (__main__.TestLevel1TemporalEngine.test_cadence_guard_unilateral_and_capped_g_eff) ... ok",
@@ -84,13 +84,13 @@
         "test_id_bitmap_open_vs_provisioned (__main__.TestLevel1TemporalEngine.test_id_bitmap_open_vs_provisioned) ... ok",
         "test_level1_c_nanosecond_benchmark (__main__.TestLevel1TemporalEngine.test_level1_c_nanosecond_benchmark) ... ok",
         "----------------------------------------------------------------------",
-        "Ran 4 tests in 0.009s",
+        "Ran 4 tests in 0.010s",
         "OK"
       ]
     },
     "test_step2a_stealthy.py": {
       "exit_code": 0,
-      "duration_s": 0.901,
+      "duration_s": 0.883,
       "passed": true,
       "stdout_lines": [],
       "stderr_lines": [
@@ -98,13 +98,13 @@
         "When attacker spoofs legitimate ID 0x5A0, separate_attacker_ecu keeps victim 0x5A0 alive. ... ok",
         "test_stealthy_injectors_preserve_cadence_and_stay_strictly_in_range (__main__.TestStep2aStealthyAndAttackerEcu.test_stealthy_injectors_preserve_cadence_and_stay_strictly_in_range) ... ok",
         "----------------------------------------------------------------------",
-        "Ran 2 tests in 0.652s",
+        "Ran 2 tests in 0.622s",
         "OK"
       ]
     },
     "test_step2b_level2.py": {
       "exit_code": 0,
-      "duration_s": 0.281,
+      "duration_s": 0.228,
       "passed": true,
       "stdout_lines": [],
       "stderr_lines": [
@@ -114,13 +114,13 @@
         "test_wrap_mask_circular_prediction_and_active_mask_skip (__main__.TestLevel2PredictorC.test_wrap_mask_circular_prediction_and_active_mask_skip)",
         "Modulo-256 wrap_mask predicts smoothly across 255->0; active_mask skips noisy/mux bytes. ... ok",
         "----------------------------------------------------------------------",
-        "Ran 3 tests in 0.018s",
+        "Ran 3 tests in 0.016s",
         "OK"
       ]
     },
     "test_step2c_level2_policy.py": {
       "exit_code": 0,
-      "duration_s": 3.735,
+      "duration_s": 3.65,
       "passed": true,
       "stdout_lines": [],
       "stderr_lines": [
@@ -129,13 +129,13 @@
         "test_stage2_temporal_and_traj_guard_catch_in_range_ramp_and_self_heal (__main__.TestStep2cLevel2Policy.test_stage2_temporal_and_traj_guard_catch_in_range_ramp_and_self_heal)",
         "Variable-prefix in-range ramp (R_dt==0, inside [60..140]) is blocked pre-EOF, then self-heals. ... ok",
         "----------------------------------------------------------------------",
-        "Ran 2 tests in 1.938s",
+        "Ran 2 tests in 1.803s",
         "OK"
       ]
     },
     "test_audit_contracts.py": {
       "exit_code": 0,
-      "duration_s": 47.425,
+      "duration_s": 47.469,
       "passed": true,
       "stdout_lines": [],
       "stderr_lines": [
@@ -148,7 +148,51 @@
         "test_4_level1_slot_overflow_and_rare_uncalibrated_id (__main__.TestAuditContracts.test_4_level1_slot_overflow_and_rare_uncalibrated_id)",
         "129th ID must NOT pollute id_seen bitmap; rare ID (`calibrated=False`) must skip L1 A/B1 checks. ... ok",
         "test_5_integrated_suffix_only_attack_prevented_without_override (__main__.TestAuditContracts.test_5_integrated_suffix_only_attack_prevented_without_override)",
-        "OpelAstra_suffix_only MUST be prevented via Shadow-Admission -> Cache2_ALLOW -> D7 Audit -> BLOCK_FULL. ... ok",
+        "OpelAstra_suffix_only MUST be prevented via Shadow-Admission -> Cache2_ALLOW -> D7 Audit -> BLOCK_FULL. ... /home/bruno/venvs/cin0114_venv/lib/python3.14/site-packages/sklearn/utils/parallel.py:144: UserWarning: `sklearn.utils.parallel.delayed` should be used with `sklearn.utils.parallel.Parallel` to make it possible to propagate the scikit-learn configuration of the current thread to the joblib workers.",
+        "  warnings.warn(",
+        "/home/bruno/venvs/cin0114_venv/lib/python3.14/site-packages/sklearn/utils/parallel.py:144: UserWarning: `sklearn.utils.parallel.delayed` should be used with `sklearn.utils.parallel.Parallel` to make it possible to propagate the scikit-learn configuration of the current thread to the joblib workers.",
+        "  warnings.warn(",
+        "/home/bruno/venvs/cin0114_venv/lib/python3.14/site-packages/sklearn/utils/parallel.py:144: UserWarning: `sklearn.utils.parallel.delayed` should be used with `sklearn.utils.parallel.Parallel` to make it possible to propagate the scikit-learn configuration of the current thread to the joblib workers.",
+        "  warnings.warn(",
+        "/home/bruno/venvs/cin0114_venv/lib/python3.14/site-packages/sklearn/utils/parallel.py:144: UserWarning: `sklearn.utils.parallel.delayed` should be used with `sklearn.utils.parallel.Parallel` to make it possible to propagate the scikit-learn configuration of the current thread to the joblib workers.",
+        "  warnings.warn(",
+        "/home/bruno/venvs/cin0114_venv/lib/python3.14/site-packages/sklearn/utils/parallel.py:144: UserWarning: `sklearn.utils.parallel.delayed` should be used with `sklearn.utils.parallel.Parallel` to make it possible to propagate the scikit-learn configuration of the current thread to the joblib workers.",
+        "  warnings.warn(",
+        "/home/bruno/venvs/cin0114_venv/lib/python3.14/site-packages/sklearn/utils/parallel.py:144: UserWarning: `sklearn.utils.parallel.delayed` should be used with `sklearn.utils.parallel.Parallel` to make it possible to propagate the scikit-learn configuration of the current thread to the joblib workers.",
+        "  warnings.warn(",
+        "/home/bruno/venvs/cin0114_venv/lib/python3.14/site-packages/sklearn/utils/parallel.py:144: UserWarning: `sklearn.utils.parallel.delayed` should be used with `sklearn.utils.parallel.Parallel` to make it possible to propagate the scikit-learn configuration of the current thread to the joblib workers.",
+        "  warnings.warn(",
+        "/home/bruno/venvs/cin0114_venv/lib/python3.14/site-packages/sklearn/utils/parallel.py:144: UserWarning: `sklearn.utils.parallel.delayed` should be used with `sklearn.utils.parallel.Parallel` to make it possible to propagate the scikit-learn configuration of the current thread to the joblib workers.",
+        "  warnings.warn(",
+        "/home/bruno/venvs/cin0114_venv/lib/python3.14/site-packages/sklearn/utils/parallel.py:144: UserWarning: `sklearn.utils.parallel.delayed` should be used with `sklearn.utils.parallel.Parallel` to make it possible to propagate the scikit-learn configuration of the current thread to the joblib workers.",
+        "  warnings.warn(",
+        "/home/bruno/venvs/cin0114_venv/lib/python3.14/site-packages/sklearn/utils/parallel.py:144: UserWarning: `sklearn.utils.parallel.delayed` should be used with `sklearn.utils.parallel.Parallel` to make it possible to propagate the scikit-learn configuration of the current thread to the joblib workers.",
+        "  warnings.warn(",
+        "/home/bruno/venvs/cin0114_venv/lib/python3.14/site-packages/sklearn/utils/parallel.py:144: UserWarning: `sklearn.utils.parallel.delayed` should be used with `sklearn.utils.parallel.Parallel` to make it possible to propagate the scikit-learn configuration of the current thread to the joblib workers.",
+        "  warnings.warn(",
+        "/home/bruno/venvs/cin0114_venv/lib/python3.14/site-packages/sklearn/utils/parallel.py:144: UserWarning: `sklearn.utils.parallel.delayed` should be used with `sklearn.utils.parallel.Parallel` to make it possible to propagate the scikit-learn configuration of the current thread to the joblib workers.",
+        "  warnings.warn(",
+        "/home/bruno/venvs/cin0114_venv/lib/python3.14/site-packages/sklearn/utils/parallel.py:144: UserWarning: `sklearn.utils.parallel.delayed` should be used with `sklearn.utils.parallel.Parallel` to make it possible to propagate the scikit-learn configuration of the current thread to the joblib workers.",
+        "  warnings.warn(",
+        "/home/bruno/venvs/cin0114_venv/lib/python3.14/site-packages/sklearn/utils/parallel.py:144: UserWarning: `sklearn.utils.parallel.delayed` should be used with `sklearn.utils.parallel.Parallel` to make it possible to propagate the scikit-learn configuration of the current thread to the joblib workers.",
+        "  warnings.warn(",
+        "/home/bruno/venvs/cin0114_venv/lib/python3.14/site-packages/sklearn/utils/parallel.py:144: UserWarning: `sklearn.utils.parallel.delayed` should be used with `sklearn.utils.parallel.Parallel` to make it possible to propagate the scikit-learn configuration of the current thread to the joblib workers.",
+        "  warnings.warn(",
+        "/home/bruno/venvs/cin0114_venv/lib/python3.14/site-packages/sklearn/utils/parallel.py:144: UserWarning: `sklearn.utils.parallel.delayed` should be used with `sklearn.utils.parallel.Parallel` to make it possible to propagate the scikit-learn configuration of the current thread to the joblib workers.",
+        "  warnings.warn(",
+        "/home/bruno/venvs/cin0114_venv/lib/python3.14/site-packages/sklearn/utils/parallel.py:144: UserWarning: `sklearn.utils.parallel.delayed` should be used with `sklearn.utils.parallel.Parallel` to make it possible to propagate the scikit-learn configuration of the current thread to the joblib workers.",
+        "  warnings.warn(",
+        "/home/bruno/venvs/cin0114_venv/lib/python3.14/site-packages/sklearn/utils/parallel.py:144: UserWarning: `sklearn.utils.parallel.delayed` should be used with `sklearn.utils.parallel.Parallel` to make it possible to propagate the scikit-learn configuration of the current thread to the joblib workers.",
+        "  warnings.warn(",
+        "/home/bruno/venvs/cin0114_venv/lib/python3.14/site-packages/sklearn/utils/parallel.py:144: UserWarning: `sklearn.utils.parallel.delayed` should be used with `sklearn.utils.parallel.Parallel` to make it possible to propagate the scikit-learn configuration of the current thread to the joblib workers.",
+        "  warnings.warn(",
+        "/home/bruno/venvs/cin0114_venv/lib/python3.14/site-packages/sklearn/utils/parallel.py:144: UserWarning: `sklearn.utils.parallel.delayed` should be used with `sklearn.utils.parallel.Parallel` to make it possible to propagate the scikit-learn configuration of the current thread to the joblib workers.",
+        "  warnings.warn(",
+        "/home/bruno/venvs/cin0114_venv/lib/python3.14/site-packages/sklearn/utils/parallel.py:144: UserWarning: `sklearn.utils.parallel.delayed` should be used with `sklearn.utils.parallel.Parallel` to make it possible to propagate the scikit-learn configuration of the current thread to the joblib workers.",
+        "  warnings.warn(",
+        "/home/bruno/venvs/cin0114_venv/lib/python3.14/site-packages/sklearn/utils/parallel.py:144: UserWarning: `sklearn.utils.parallel.delayed` should be used with `sklearn.utils.parallel.Parallel` to make it possible to propagate the scikit-learn configuration of the current thread to the joblib workers.",
+        "  warnings.warn(",
+        "ok",
         "test_6_shadow_admit_defers_temporal_commit_and_ar8_never_populates_block_full (__main__.TestAuditContracts.test_6_shadow_admit_defers_temporal_commit_and_ar8_never_populates_block_full)",
         "Shadow-admit frames rejected by S2 MUST NOT contaminate temporal state; S2_AR8_TRAJ never inserts BLOCK_FULL. ... ok",
         "test_7_generation_mismatch_quota_and_injector_faithfulness (__main__.TestAuditContracts.test_7_generation_mismatch_quota_and_injector_faithfulness)",
@@ -156,7 +200,7 @@
         "test_8_late_stage2_approval_never_rolls_back_ar8_and_d7_sampler_active (__main__.TestAuditContracts.test_8_late_stage2_approval_never_rolls_back_ar8_and_d7_sampler_active)",
         "Out-of-order late S2 approval (seq=110 after seq=120) MUST NOT roll back AR8 history; D7 sampler active. ... ok",
         "----------------------------------------------------------------------",
-        "Ran 8 tests in 45.536s",
+        "Ran 8 tests in 45.627s",
         "OK"
       ]
     }

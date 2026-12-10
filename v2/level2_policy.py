@@ -286,16 +286,15 @@ class Stage2TemporalHybrid:
         return tot
 
     def commit_live_benign(
-        self, can_id: int, ts_ns: int, payload_8: bytes, seq: Optional[int] = None
+        self, can_id: int, ts_ns: int, payload_8: bytes, seq: int
     ) -> bool:
         """Update Stage 2's causal 4-frame history strictly monotonically on approved ALLOW frames."""
         sl = self.id_to_slot.get(can_id, -1)
         if sl < 0:
             return False
-        if seq is not None:
-            if int(seq) <= self._live_last_seq.get(sl, -1):
-                return False
-            self._live_last_seq[sl] = int(seq)
+        if int(seq) <= self._live_last_seq.get(sl, -1):
+            return False
+        self._live_last_seq[sl] = int(seq)
         self._reanchor_cand.pop(sl, None)
         arr = np.frombuffer(payload_8, dtype=np.uint8).copy()
         mu_dt = self.mu_dt_ns.get(sl, 0.0)
