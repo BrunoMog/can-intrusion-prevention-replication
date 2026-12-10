@@ -147,8 +147,38 @@ class CalibratedStage2Hybrid:
         return (1 if d_q8 < thr_q8 else 0), float(norm_margin)
 
 
+class EmpiricalLatencySampler:
+    """Deterministic cyclic sampler over real C CLOCK_MONOTONIC_RAW latencies."""
+
+    def __init__(self, lat_ns: np.ndarray) -> None:
+        self._arr = np.ascontiguousarray(lat_ns, dtype=np.int64).tolist()
+        self._n = len(self._arr)
+        self._idx = 0
+
+    def __call__(self) -> int:
+        v = self._arr[self._idx]
+        self._idx += 1
+        if self._idx >= self._n:
+            self._idx = 0
+        return v
+
+
+def _measure_l0_latency_profile(qmodel: QuantIsolationForest, cal_payload: np.ndarray) -> Tuple[np.ndarray, Dict[str, float]]:
+    n_bench = min(10_000, len(cal_payload))
+    lat_ns, _ = qmodel.bench_ns(cal_payload[:n_bench, :5], warmup=2000)
+    summary = {
+        "n_samples": int(len(lat_ns)),
+        "p50_ns": float(np.percentile(lat_ns, 50)),
+        "p95_ns": float(np.percentile(lat_ns, 95)),
+        "p99_ns": float(np.percentile(lat_ns, 99)),
+        "p999_ns": float(np.percentile(lat_ns, 99.9)),
+        "max_ns": float(np.max(lat_ns)),
+    }
+    return lat_ns, summary
+
+
 def main() -> None:
-    print("=== STEP 1d: FULL MARCO 1 GATE EVALUATION (L0 + L1 + 3 CACHES + CHRONO BONFERRONI) ===\n")
+    print("=== STEP 1d: FULL MARCO 1 GATE EVALUATION (L0 + L1 + 3 CACHES + REAL C LATENCY + COUNTERFACTUAL) ===\n")
 
     # Shared OpelAstra training/cal base to avoid redundant retraining across OpelAstra test logs
     oa_testing = load_opel_astra_chrono("testing", train_frac=0.75, max_train_cal_frames=120_000, max_test_frames=80_000)
@@ -174,11 +204,11 @@ def main() -> None:
     ]
 
     # Cache fitted models per vehicle family (strictly Bloco 1 + Bloco 2)
-    fitted_cache: Dict[str, Tuple[Any, Any, CalibratedStage2Hybrid]] = {}
+    fitted_cache: Dict[str, Tuple[Any, Any, CalibratedStage2Hybrid, np.ndarray, Dict[str, float]]] = {}
 
     header = (
-        f"{'Scenario':22s} | {'Mode / ECU':24s} | {'ImmPrev':>7s} | {'Subseq':>7s} | "
-        f"{'FFE':>4s} | {'FPR_e2e':>8s} | {'WorstID':>8s} | {'BusOff':>6s} | {'BenDrop':>7s}"
+        f"{'Scenario':22s} | {'Mode / ECU':28s} | {'ImmPrev':>7s} | {'Subseq':>7s} | "
+        f"{'FFE':>4s} | {'FPR_e2e':>8s} | {'WorstID':>8s} | {'Atk/BenBO':>9s} | {'D4Miss':>6s}"
     )
     print(header)
     print("-" * len(header))
@@ -194,9 +224,10 @@ def main() -> None:
                 sp, id_mode=L1_MODE_PROVISIONED, alpha_hard_total=0.0015, alpha_soft_total=0.06
             )
             s2 = CalibratedStage2Hybrid(sp)
-            fitted_cache[fam_key] = (art_open, art_prov, s2)
+            lat_vec, lat_summary = _measure_l0_latency_profile(art_open.qmodel_l0, sp.cal.payload)
+            fitted_cache[fam_key] = (art_open, art_prov, s2, lat_vec, lat_summary)
 
-        art_open, art_prov, s2 = fitted_cache[fam_key]
+        art_open, art_prov, s2, lat_vec, lat_summary = fitted_cache[fam_key]
         all_ids = np.unique(np.concatenate([sp.train.can_id, sp.cal.can_id, sp.test.can_id]))
         ecu_map_8 = build_synthetic_ecu_grouping(all_ids, n_ecus=8, seed=42)
 
@@ -215,14 +246,20 @@ def main() -> None:
             },
             "l0_memory_bytes": art_open.qmodel_l0.memory_bytes,
             "l1_memory_bytes": art_open.l1_engine.memory_bytes,
+            "l0_measured_latency_ns": lat_summary,
             "runs": {},
         }
 
-        for run_label, art, ecu_map in [
-            ("Marco1_OpenPnP_ProxyID", art_open, None),
-            ("Marco1_OpenPnP_MultiECU8", art_open, ecu_map_8),
-            ("Marco1_Prov_ProxyID", art_prov, None),
-        ]:
+        run_specs: List[Tuple[str, Any, Any, bool]] = [
+            ("Marco1_OpenPnP_ProxyID", art_open, None, False),
+            ("Marco1_OpenPnP_MultiECU8", art_open, ecu_map_8, False),
+            ("Marco1_Prov_ProxyID", art_prov, None, False),
+        ]
+        # Versioned counterfactual ablation for Anti-State-Freeze Latch-Up Invariant
+        if sc_name == "OpelAstra_benign_only":
+            run_specs.append(("Marco1_NoAntiLatchUp_ProxyID", art_open, None, True))
+
+        for run_label, art, ecu_map, allow_l1_hard in run_specs:
             caches = IpsCachesC11(allow_sets=128, block_prefix_sets=64, block_full_sets=64, c1_quar_sets=64, stage2_q_max=64)
             tcfg = ThreeCacheConfig(
                 allow_ttl_ns=100_000_000,
@@ -232,25 +269,41 @@ def main() -> None:
                 stage2_q_max=64,
                 tau_block_cache_s2=-0.01,
             )
-            pol = Marco1IntegratedPolicy(art, stage2_eval=s2.eval_one, caches=caches, cfg=tcfg)
+            pol = Marco1IntegratedPolicy(
+                art,
+                stage2_eval=s2.eval_one,
+                caches=caches,
+                cfg=tcfg,
+                enable_shadow_allow_admission=True,
+                allow_l1_payload_hard_block=allow_l1_hard,
+                exec_d4_sampler=EmpiricalLatencySampler(lat_vec),
+            )
             pol.warmup_from_trace(w_ids, w_ts, w_pay)
 
-            sim_cfg = SimConfigV2(name=run_label, hw_overhead_ns=10_000, ecu_map=ecu_map)
+            sim_cfg = SimConfigV2(name=run_label, hw_overhead_ns=10_000, ecu_map=ecu_map, separate_attacker_ecu=True)
             m = run_can_simulation_v2(sp.test, pol, sim_cfg)
 
             entry = m.to_dict()
             entry["policy_telemetry"] = pol.get_policy_counters()
             entry["cache_memory_bytes"] = caches.memory_bytes
+            entry["memory_breakdown_bytes"] = {
+                "l0_bytes": art.qmodel_l0.memory_bytes,
+                "l1_bytes": art.l1_engine.memory_bytes,
+                "caches_c11_bytes": caches.memory_bytes,
+                "total_bytes": art.qmodel_l0.memory_bytes + art.l1_engine.memory_bytes + caches.memory_bytes,
+            }
             sc_out["runs"][run_label] = entry
 
             imm_s = f"{100.0 * m.immediate_pre_eof_prevention_rate:6.1f}%" if m.attack_episodes > 0 else "   N/A "
             sub_s = f"{100.0 * m.subsequent_burst_prevention_rate:6.1f}%" if m.subsequent_attack_frames_total > 0 else "   N/A "
             print(
-                f"{sc_name:22s} | {run_label:24s} | {imm_s:>7s} | {sub_s:>7s} | "
+                f"{sc_name:22s} | {run_label:28s} | {imm_s:>7s} | {sub_s:>7s} | "
                 f"{m.first_frame_exposure_count:4d} | "
                 f"{100.0 * m.e2e_benign_disruption_rate_global:7.3f}% | "
                 f"{100.0 * m.worst_can_id_benign_disruption_rate:7.2f}% | "
-                f"{m.bus_off_events:6d} | {m.benign_dropped_bus_off:7d}"
+                f"{m.attacker_bus_off_events:4d}/{m.benign_ecu_bus_off_events:<4d} | "
+                f"{m.deadline_misses_d4:6d}",
+                flush=True,
             )
 
         results[sc_name] = sc_out

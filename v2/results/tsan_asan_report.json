@@ -1,0 +1,29 @@
+{
+  "generated_at_utc": "2026-12-10T14:52:20Z",
+  "sanitizers": {
+    "tsan": {
+      "exit_code": 0,
+      "duration_s": 2.851,
+      "stdout_lines": [
+        "[PASS] test_exact_75bit_no_hash_collision_false_positive",
+        "[PASS] test_uses_left_quota_and_clock_second_chance",
+        "[PASS] test_triple_buffer_incremental_authoritative_state",
+        "[PASS] test_3thread_spsc_concurrency_stress: frames=200000, torn_errors=0, max_inflight=8/8, allow_hits=4878, block_full_hits=384, fail_closed=74494, contended_fc=1, s2_jobs=20243, mem=67.1 KB",
+        "ALL C11 CONCURRENCY & CACHE TESTS PASSED."
+      ],
+      "stderr_lines": []
+    },
+    "asan_ubsan": {
+      "exit_code": 0,
+      "duration_s": 0.225,
+      "stdout_lines": [
+        "[PASS] test_exact_75bit_no_hash_collision_false_positive",
+        "[PASS] test_uses_left_quota_and_clock_second_chance",
+        "[PASS] test_triple_buffer_incremental_authoritative_state",
+        "[PASS] test_3thread_spsc_concurrency_stress: frames=200000, torn_errors=0, max_inflight=8/8, allow_hits=0, block_full_hits=0, fail_closed=98649, contended_fc=0, s2_jobs=1351, mem=67.1 KB",
+        "ALL C11 CONCURRENCY & CACHE TESTS PASSED."
+      ],
+      "stderr_lines": []
+    }
+  }
+}

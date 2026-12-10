@@ -39,28 +39,30 @@ size_t level1_memory_bytes(const Level1Engine *eng) {
     return eng ? sizeof(Level1Engine) : 0u;
 }
 
-int32_t level1_register_id(
+int32_t level1_register_id_ex(
     Level1Engine *eng,
     uint16_t      can_id,
     double        mu_dt_ns,
     double        sigma_dt_ns,
     const float   sigma_delta[5],
-    const float   sigma_ema[5]
+    const float   sigma_ema[5],
+    uint8_t       calibrated
 ) {
     if (!eng) return -1;
     uint16_t id11 = (uint16_t)(can_id & 0x7FFu);
 
-    /* Mark in 256-byte bitmap */
-    eng->id_seen[id11 >> 3] |= (uint8_t)(1u << (id11 & 7u));
-
     int16_t slot = eng->id_to_slot[id11];
     if (slot < 0) {
+        /* Check slot capacity BEFORE marking id_seen bitmap (never pollute Provisioned whitelist!) */
         if (eng->num_slots >= IPS_MAX_CAN_ID_SLOTS) {
             return -1;
         }
         slot = (int16_t)(eng->num_slots++);
         eng->id_to_slot[id11] = slot;
     }
+
+    /* Mark in 256-byte bitmap only after a valid slot is guaranteed */
+    eng->id_seen[id11 >> 3] |= (uint8_t)(1u << (id11 & 7u));
 
     Level1IdParams *p = &eng->params[slot];
     p->mu_dt_ns = mu_dt_ns;
@@ -73,8 +75,19 @@ int32_t level1_register_id(
     p->tau_dt_hard = eng->global_tau_dt_hard;
     p->tau_l1_soft = eng->global_tau_l1_soft;
     p->tau_l1_hard = eng->global_tau_l1_hard;
-    p->calibrated = 1u;
+    p->calibrated = calibrated ? 1u : 0u;
     return (int32_t)slot;
+}
+
+int32_t level1_register_id(
+    Level1Engine *eng,
+    uint16_t      can_id,
+    double        mu_dt_ns,
+    double        sigma_dt_ns,
+    const float   sigma_delta[5],
+    const float   sigma_ema[5]
+) {
+    return level1_register_id_ex(eng, can_id, mu_dt_ns, sigma_dt_ns, sigma_delta, sigma_ema, 1u);
 }
 
 void level1_set_id_thresholds(

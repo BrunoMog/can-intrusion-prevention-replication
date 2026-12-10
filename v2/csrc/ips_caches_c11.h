@@ -75,10 +75,12 @@ typedef struct {
 _Static_assert(sizeof(IpsAtomicSlot32) == 32, "IpsAtomicSlot32 must be 32 bytes");
 
 typedef struct {
-    uint32_t         num_sets;     /* Power of 2 */
-    uint32_t         set_mask;     /* num_sets - 1 */
-    IpsAtomicSlot32 *slots;        /* num_sets * 4 contiguous 64B-aligned slots */
-    uint8_t         *clock_hands;  /* Private to Thread 2 (sole writer), length num_sets */
+    uint32_t          num_sets;     /* Power of 2 */
+    uint32_t          set_mask;     /* num_sets - 1 */
+    IpsAtomicSlot32  *slots;        /* num_sets * 4 contiguous 64B-aligned slots */
+    _Atomic uint8_t  *ref_bits;     /* Separate C11 atomic Clock reference bits (num_sets * 4) */
+    _Atomic uint32_t *uses_rem;     /* Separate C11 atomic remaining-use quotas (num_sets * 4) */
+    uint8_t          *clock_hands;  /* Private to Thread 2 (sole writer), length num_sets */
 } IpsCacheTable;
 
 /* Decoded results returned to Thread 1 (reader) */
@@ -250,9 +252,20 @@ void ips_c11_t1_quarantine_clear_key(IpsC11State *st, uint16_t can_id, const uin
 /* Lock-free O(1) reader for SPSC Triple Buffer (Thread 1 only) */
 const CanIdTemporalState *ips_c11_t1_read_temporal(IpsC11State *st, uint32_t id_slot);
 
-/* Stage-2 queue saturation check for deterministic Fail-Closed (Thread 1) */
+/* Stage-2 queue saturation & atomic slot reservation (guarantees in_flight <= Q_max across all rings) */
 int ips_c11_is_stage2_full(const IpsC11State *st);
 uint32_t ips_c11_stage2_in_flight(const IpsC11State *st);
+int ips_c11_try_reserve_stage2_slot(IpsC11State *st);
+void ips_c11_release_stage2_slot(IpsC11State *st);
+
+/* Test helper: simulate active writer (odd seq_ver) on a set's way 0 to verify fail-closed on contention */
+void ips_c11_test_set_slot_contended(
+    IpsC11State *st,
+    int32_t      table_kind, /* 0=ALLOW, 1=BLOCK_PREFIX, 2=BLOCK_FULL, 3=QUARANTINE */
+    uint16_t     can_id,
+    const uint8_t d8[8],
+    int          make_odd
+);
 
 /* --- Thread 2 (Sole Writer to all shared tables & authoritative temporal state) --- */
 void ips_c11_t2_insert_allow(

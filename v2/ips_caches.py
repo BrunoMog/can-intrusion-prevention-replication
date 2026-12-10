@@ -130,6 +130,23 @@ def _ensure_lib() -> ctypes.CDLL:
     ]
     lib.ips_c11_t2_commit_temporal.restype = ctypes.c_int
 
+    lib.ips_c11_is_stage2_full.argtypes = [ctypes.c_void_p]
+    lib.ips_c11_is_stage2_full.restype = ctypes.c_int
+
+    lib.ips_c11_stage2_in_flight.argtypes = [ctypes.c_void_p]
+    lib.ips_c11_stage2_in_flight.restype = ctypes.c_uint32
+
+    lib.ips_c11_try_reserve_stage2_slot.argtypes = [ctypes.c_void_p]
+    lib.ips_c11_try_reserve_stage2_slot.restype = ctypes.c_int
+
+    lib.ips_c11_release_stage2_slot.argtypes = [ctypes.c_void_p]
+    lib.ips_c11_release_stage2_slot.restype = None
+
+    lib.ips_c11_test_set_slot_contended.argtypes = [
+        ctypes.c_void_p, ctypes.c_int32, ctypes.c_uint16, u8_p, ctypes.c_int,
+    ]
+    lib.ips_c11_test_set_slot_contended.restype = None
+
     lib.ips_c11_bench_lookups_ns.argtypes = [
         ctypes.c_void_p, u16_p, u8_p, ctypes.c_int32, ctypes.c_int32, u64_p,
     ]
@@ -259,6 +276,24 @@ class IpsCachesC11:
         self._fill8(p8)
         return bool(self._lib.ips_c11_t2_commit_temporal(self._handle, id_slot, frame_seq, ts_ns, self._b8_p))
 
+    def is_stage2_full(self) -> bool:
+        return bool(self._lib.ips_c11_is_stage2_full(self._handle))
+
+    def stage2_in_flight(self) -> int:
+        return int(self._lib.ips_c11_stage2_in_flight(self._handle))
+
+    def try_reserve_stage2_slot(self) -> bool:
+        return bool(self._lib.ips_c11_try_reserve_stage2_slot(self._handle))
+
+    def release_stage2_slot(self) -> None:
+        self._lib.ips_c11_release_stage2_slot(self._handle)
+
+    def test_set_slot_contended(self, table_kind: int, can_id: int, p8: bytes, make_odd: bool) -> None:
+        self._fill8(p8)
+        self._lib.ips_c11_test_set_slot_contended(
+            self._handle, ctypes.c_int32(table_kind), ctypes.c_uint16(can_id), self._b8_p, ctypes.c_int(1 if make_odd else 0)
+        )
+
     def bench_lookups_ns(
         self, can_ids: np.ndarray, payloads_8: np.ndarray, table_kind: int
     ) -> np.ndarray:
@@ -357,6 +392,7 @@ class ThreeCacheShadowPolicy:
         # (complete_ts_ns, seq, can_id, payload_8, prefix_flagged_s1, from_suffix_div, is_anom, s2_score)
         self._s2_heap: List[Tuple[int, int, int, bytes, bool, bool, int, float]] = []
         self._s2_pending_keys: Set[Tuple[int, bytes]] = set()
+        self._s2_pending_prefix_cnt: Dict[Tuple[int, bytes], int] = {}
 
         # Counters
         self.stage2_dispatches = 0
@@ -367,6 +403,7 @@ class ThreeCacheShadowPolicy:
         self.block_full_hits = 0
         self.quarantine_hits = 0
         self.suffix_divergences = 0
+        self.contended_fail_closed = 0
 
     def advance_time(self, sim_t_ns: int) -> None:
         """Drain completed Stage-2 verdicts up to `sim_t_ns` (acts as Thread 2 Sole Writer)."""
@@ -375,9 +412,15 @@ class ThreeCacheShadowPolicy:
             self._s2_pending_keys.discard((cid, p8))
             p5 = p8[:5]
 
-            # Clear quarantine for this prefix once Stage 2 renders verdict
-            self.caches.t2_clear_quarantine(cid, p5)
-            self.caches.t1_quarantine_clear_key(cid, p5)
+            # Only clear quarantine once ALL pending Stage-2 jobs for this prefix have completed!
+            pk = (cid, p5)
+            rem_p = self._s2_pending_prefix_cnt.get(pk, 1) - 1
+            if rem_p <= 0:
+                self._s2_pending_prefix_cnt.pop(pk, None)
+                self.caches.t2_clear_quarantine(cid, p5)
+                self.caches.t1_quarantine_clear_key(cid, p5)
+            else:
+                self._s2_pending_prefix_cnt[pk] = rem_p
 
             if is_anom == 0:
                 # Benign confirmed by Stage 2 -> populate Cache2_ALLOW bound to suffix + commit temporal
@@ -420,6 +463,8 @@ class ThreeCacheShadowPolicy:
             return False
         is_anom, s2_score = self.stage2_eval(cid, p8)
         self._s2_pending_keys.add(key_full)
+        pk = (cid, p8[:5])
+        self._s2_pending_prefix_cnt[pk] = self._s2_pending_prefix_cnt.get(pk, 0) + 1
         self.stage2_dispatches += 1
         heapq.heappush(
             self._s2_heap,
@@ -458,16 +503,19 @@ class ThreeCacheShadowPolicy:
         p5 = info.prefix_5
         now = info.ts_ns
 
-        # 1. Negative prefix cache (high-confidence Stage-1 + Stage-2 confirmed bad prefixes)
+        # 1. Negative prefix cache (Fail-Closed on hit OR Seqlock read contention!)
         r_bp = self.caches.lookup_block_prefix(cid, p5, now)
         if r_bp.hit:
             self.block_prefix_hits += 1
             return PhaseOutcome(Decision.BLOCK_D4, exec_ns=200, reason="CACHE2_BLOCK_PREFIX")
+        if r_bp.contended:
+            self.contended_fail_closed += 1
+            return PhaseOutcome(Decision.BLOCK_D4, exec_ns=200, reason="CACHE2_BLOCK_PREFIX_CONTENDED_FC")
 
-        # 2. Quarantine check (T1 local immediate quarantine + Cache 1 PENDING_SUFFIX_AUDIT)
+        # 2. Quarantine check (T1 local immediate quarantine + Cache 1 PENDING_SUFFIX_AUDIT; fail-closed on contention)
         in_local_q = self.caches.t1_quarantine_check(cid, p5, now)
         r_c1 = self.caches.lookup_quarantine(cid, p5, now)
-        if in_local_q or (r_c1.hit and r_c1.state_code == IPS_C1_PENDING_SUFFIX):
+        if in_local_q or r_c1.contended or (r_c1.hit and r_c1.state_code == IPS_C1_PENDING_SUFFIX):
             self.quarantine_hits += 1
             self._cur_in_quarantine = True
             if self.cfg.strict_quarantine_block or self._stage2_queue_full():
@@ -509,11 +557,14 @@ class ThreeCacheShadowPolicy:
         p8 = info.payload_8
         now = info.ts_ns
 
-        # 1. Exact 75-bit negative full-frame cache (pre-EOF D7 prevention of recurring suffix attacks!)
+        # 1. Exact 75-bit negative full-frame cache (Fail-Closed on hit OR Seqlock read contention!)
         r_bf = self.caches.lookup_block_full(cid, p8, now)
         if r_bf.hit:
             self.block_full_hits += 1
             return PhaseOutcome(Decision.BLOCK_D7, exec_ns=self.cfg.sim_exec_d7_ns, reason="CACHE2_BLOCK_FULL_75B")
+        if r_bf.contended:
+            self.contended_fail_closed += 1
+            return PhaseOutcome(Decision.BLOCK_D7, exec_ns=self.cfg.sim_exec_d7_ns, reason="CACHE2_BLOCK_FULL_CONTENDED_FC")
 
         # 2. Mandatory O(1) suffix audit if Cache2_ALLOW hit in Phase B1
         if self._cur_allow_hit:

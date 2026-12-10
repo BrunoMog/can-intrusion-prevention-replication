@@ -27,10 +27,13 @@ typedef struct {
     IpsC11State     *st;
     _Atomic int      t1_done;
     _Atomic int      t2_done;
+    uint32_t         t3_spin_iters;
     uint64_t         t1_allow_hits;
     uint64_t         t1_block_full_hits;
     uint64_t         t1_fail_closed;
+    uint64_t         t1_contended_fc;
     uint64_t         t1_torn_errors;
+    uint32_t         max_observed_in_flight;
     uint64_t         t2_processed_events;
     uint64_t         t2_processed_verdicts;
     uint64_t         t3_jobs;
@@ -44,6 +47,12 @@ static void *thread3_stage2_worker(void *arg) {
     for (;;) {
         if (ips_spsc_pop(&st->ring_t2_to_t3, &job)) {
             ctx->t3_jobs++;
+            /* Optional calibrated compute load to force real queue saturation under stress */
+            volatile uint32_t acc = 0u;
+            for (uint32_t s = 0; s < ctx->t3_spin_iters; s++) {
+                acc += (s ^ (uint32_t)job.frame_seq);
+            }
+            (void)acc;
             IpsStage2Verdict v;
             v.frame_seq = job.frame_seq;
             v.ts_ns = job.ts_ns;
@@ -83,7 +92,7 @@ static void *thread2_state_manager(void *arg) {
         while (ips_spsc_pop(&st->ring_t3_to_t2, &vd)) {
             did_work = 1;
             ctx->t2_processed_verdicts++;
-            atomic_fetch_sub_explicit(&st->stage2_in_flight, 1u, memory_order_acq_rel);
+            ips_c11_release_stage2_slot(st);
 
             uint8_t pay[8];
             for (int b = 0; b < 8; b++) {
@@ -114,7 +123,7 @@ static void *thread2_state_manager(void *arg) {
             }
         }
 
-        /* Drain events pushed by Thread 1 */
+        /* Drain events pushed by Thread 1 (Stage-2 slot was ALREADY reserved atomically by T1!) */
         while (ips_spsc_pop(&st->ring_t1_to_t2, &ev)) {
             did_work = 1;
             ctx->t2_processed_events++;
@@ -142,9 +151,9 @@ static void *thread2_state_manager(void *arg) {
                 job.can_id = ev.can_id;
                 job.prefix_flagged_s1 = ev.prefix_flagged_s1;
                 job.from_suffix_div = (ev.event_type == IPS_EVT_SUFFIX_DIVERGENCE) ? 1u : 0u;
-                if (ips_spsc_push(&st->ring_t2_to_t3, &job)) {
-                    atomic_fetch_add_explicit(&st->stage2_in_flight, 1u, memory_order_acq_rel);
-                } else {
+                /* Because T1 reserved slot <= Q_max and ring_t2_to_t3 cap >= 2*Q_max, push MUST succeed */
+                if (!ips_spsc_push(&st->ring_t2_to_t3, &job)) {
+                    ips_c11_release_stage2_slot(st);
                     st->stage2_queue_drops++;
                 }
             }
@@ -221,13 +230,63 @@ static void test_triple_buffer_incremental_authoritative_state(void) {
     printf("[PASS] test_triple_buffer_incremental_authoritative_state\n");
 }
 
+static void test_uses_left_quota_and_clock_second_chance(void) {
+    /* 1. Verify uses_left quota decrements atomically and expires after exact K hits */
+    IpsC11State *st = ips_c11_create(1u, 1u, 1u, 1u, 8u);
+    assert(st != NULL);
+
+    uint8_t p[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    ips_c11_t2_insert_block_full(st, 0x100u, p, 1000000ULL, 1u, 3u, 100ULL);
+    IpsLookupResult r1 = ips_c11_lookup_block_full(st, 0x100u, p, 200ULL);
+    IpsLookupResult r2 = ips_c11_lookup_block_full(st, 0x100u, p, 300ULL);
+    IpsLookupResult r3 = ips_c11_lookup_block_full(st, 0x100u, p, 400ULL);
+    IpsLookupResult r4 = ips_c11_lookup_block_full(st, 0x100u, p, 500ULL);
+    assert(r1.hit == 1u && r1.uses_left == 2u);
+    assert(r2.hit == 1u && r2.uses_left == 1u);
+    assert(r3.hit == 1u && r3.uses_left == 0u);
+    assert(r4.hit == 0u); /* Quota exhausted BEFORE TTL! */
+
+    /* 2. Verify Clock eviction preserves recently-hit key via atomic ref_bits */
+    uint8_t k0[8] = {0x10, 0, 0, 0, 0, 0, 0, 0};
+    uint8_t k1[8] = {0x11, 0, 0, 0, 0, 0, 0, 0};
+    uint8_t k2[8] = {0x12, 0, 0, 0, 0, 0, 0, 0};
+    uint8_t k3[8] = {0x13, 0, 0, 0, 0, 0, 0, 0};
+    uint8_t k4[8] = {0x14, 0, 0, 0, 0, 0, 0, 0};
+    uint8_t k5[8] = {0x15, 0, 0, 0, 0, 0, 0, 0};
+    /* Fill all 4 ways of the single set (all ref_bits = 1) */
+    ips_c11_t2_insert_block_prefix(st, 0x200u, k0, 1000000ULL, 1u, 10u, 100ULL);
+    ips_c11_t2_insert_block_prefix(st, 0x201u, k1, 1000000ULL, 2u, 10u, 100ULL);
+    ips_c11_t2_insert_block_prefix(st, 0x202u, k2, 1000000ULL, 3u, 10u, 100ULL);
+    ips_c11_t2_insert_block_prefix(st, 0x203u, k3, 1000000ULL, 4u, 10u, 100ULL);
+    /* Inserting k4 clears ref_bits 0..3 and evicts way 0 (k0); now ways 1,2,3 have ref=0, way 0 (k4) has ref=1, hand=1 */
+    ips_c11_t2_insert_block_prefix(st, 0x204u, k4, 1000000ULL, 5u, 10u, 100ULL);
+    assert(ips_c11_lookup_block_prefix(st, 0x200u, k0, 200ULL).hit == 0u);
+    /* Touch way 1 (k1) via lookup -> MUST set ref_bit[1] = 1 so Clock skips k1 and evicts k2 instead! */
+    assert(ips_c11_lookup_block_prefix(st, 0x201u, k1, 200ULL).hit == 1u);
+    ips_c11_t2_insert_block_prefix(st, 0x205u, k5, 1000000ULL, 6u, 10u, 100ULL);
+    assert(ips_c11_lookup_block_prefix(st, 0x201u, k1, 300ULL).hit == 1u); /* Preserved by Clock second-chance! */
+    assert(ips_c11_lookup_block_prefix(st, 0x202u, k2, 300ULL).hit == 0u); /* Evicted instead! */
+
+    /* 3. Verify contended slot explicitly reports contended=1 (never silent miss!) */
+    ips_c11_test_set_slot_contended(st, 1, 0x204u, k4, 1);
+    IpsLookupResult rc = ips_c11_lookup_block_prefix(st, 0x204u, k4, 300ULL);
+    assert(rc.hit == 0u && rc.contended == 1u);
+    ips_c11_test_set_slot_contended(st, 1, 0x204u, k4, 0);
+
+    ips_c11_destroy(st);
+    printf("[PASS] test_uses_left_quota_and_clock_second_chance\n");
+}
+
 static void test_3thread_spsc_concurrency_stress(void) {
-    IpsC11State *st = ips_c11_create(64u, 32u, 64u, 32u, 64u);
+    /* Use tight Q_max = 8 and heavier T3 compute spin to PROVE real saturation + atomic slot cap! */
+    const uint32_t q_max = 8u;
+    IpsC11State *st = ips_c11_create(64u, 32u, 64u, 32u, q_max);
     assert(st != NULL);
 
     StressCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.st = st;
+    ctx.t3_spin_iters = 50000u;
     atomic_init(&ctx.t1_done, 0);
     atomic_init(&ctx.t2_done, 0);
 
@@ -243,9 +302,13 @@ static void test_3thread_spsc_concurrency_stress(void) {
         uint64_t now_ns = seq * 250000ULL;
         uint16_t cid = (uint16_t)(seq % 8u);
         uint8_t pay[8] = {
-            (uint8_t)(cid), (uint8_t)((seq / 8u) & 0x03u), 0x10u, 0x20u, 0x30u,
+            (uint8_t)(cid), (uint8_t)((seq / 8u) & 0x03u), (uint8_t)((seq / 128u) & 0xFFu), 0x20u, 0x30u,
             0x40u, 0x50u, (cid == 0u && ((seq / 8u) & 0x03u) == 0u) ? 0xEEu : 0x60u
         };
+
+        uint32_t cur_inflight = ips_c11_stage2_in_flight(st);
+        if (cur_inflight > ctx.max_observed_in_flight) ctx.max_observed_in_flight = cur_inflight;
+        assert(cur_inflight <= q_max); /* Hard atomic reservation cap invariant! */
 
         /* Read Triple Buffer & verify strict monotonicity + internal consistency */
         const CanIdTemporalState *snap = ips_c11_t1_read_temporal(st, cid);
@@ -253,22 +316,27 @@ static void test_3thread_spsc_concurrency_stress(void) {
         if (snap->last_committed_seq < last_seen_seq[cid]) {
             ctx.t1_torn_errors++;
         }
-        /* Consistency invariant: last_valid_ns == last_committed_seq * 250000ULL */
         if (snap->last_committed_seq > 0u && snap->last_valid_ns != snap->last_committed_seq * 250000ULL) {
             ctx.t1_torn_errors++;
         }
         last_seen_seq[cid] = snap->last_committed_seq;
 
-        /* Phase B1: Check ALLOW & BLOCK_PREFIX */
-        int local_quar = ips_c11_t1_quarantine_check(st, cid, pay, now_ns);
-        IpsLookupResult r_allow = ips_c11_lookup_allow(st, cid, pay, now_ns);
+        /* Phase B1: Check BLOCK_PREFIX (fail-closed on hit OR contention!) */
         IpsLookupResult r_bpref = ips_c11_lookup_block_prefix(st, cid, pay, now_ns);
-        (void)r_bpref;
+        if (r_bpref.hit || r_bpref.contended) {
+            if (r_bpref.contended) ctx.t1_contended_fc++;
+            continue;
+        }
+        int local_quar = ips_c11_t1_quarantine_check(st, cid, pay, now_ns);
+        IpsLookupResult r_quar = ips_c11_lookup_quarantine(st, cid, pay, now_ns);
+        int in_quar = local_quar || r_quar.hit || r_quar.contended;
+        IpsLookupResult r_allow = ips_c11_lookup_allow(st, cid, pay, now_ns);
 
-        /* Phase B2: Check BLOCK_FULL (75-bit exact) & suffix audit */
+        /* Phase B2: Check BLOCK_FULL (75-bit exact; fail-closed on hit OR contention!) */
         IpsLookupResult r_bfull = ips_c11_lookup_block_full(st, cid, pay, now_ns);
-        if (r_bfull.hit) {
-            ctx.t1_block_full_hits++;
+        if (r_bfull.hit || r_bfull.contended) {
+            if (r_bfull.hit) ctx.t1_block_full_hits++;
+            else ctx.t1_contended_fc++;
             continue;
         }
 
@@ -279,13 +347,12 @@ static void test_3thread_spsc_concurrency_stress(void) {
         ev.payload_u64 = ips_pack_payload64(pay);
         ev.prefix_flagged_s1 = 0u;
 
-        if (!local_quar && r_allow.hit) {
+        if (!in_quar && r_allow.hit) {
             ctx.t1_allow_hits++;
             uint32_t rx_suf = ips_pack_suffix24(pay + 5);
             if (rx_suf != r_allow.suffix_u24) {
-                /* Immediate T1 quarantine + suffix divergence dispatch (Fail-Closed if queue full) */
                 ips_c11_t1_quarantine_add(st, cid, pay, now_ns + 5000000ULL);
-                if (ips_c11_is_stage2_full(st)) {
+                if (!ips_c11_try_reserve_stage2_slot(st)) {
                     ctx.t1_fail_closed++;
                     continue;
                 }
@@ -293,8 +360,8 @@ static void test_3thread_spsc_concurrency_stress(void) {
             } else {
                 ev.event_type = IPS_EVT_DIRECT_ALLOW;
             }
-        } else if (seq % 11u == 0u || local_quar) {
-            if (ips_c11_is_stage2_full(st)) {
+        } else if (seq % 2u == 0u || in_quar) {
+            if (!ips_c11_try_reserve_stage2_slot(st)) {
                 ctx.t1_fail_closed++;
                 continue;
             }
@@ -313,14 +380,21 @@ static void test_3thread_spsc_concurrency_stress(void) {
     pthread_join(th3, NULL);
 
     assert(ctx.t1_torn_errors == 0u);
+    assert(ctx.max_observed_in_flight <= q_max);
+    assert(ctx.t1_fail_closed > 0u); /* Prove real queue saturation & Fail-Closed triggered! */
+    assert(ips_c11_stage2_in_flight(st) == 0u); /* Prove zero leaked reservations! */
     printf(
         "[PASS] test_3thread_spsc_concurrency_stress: frames=%d, torn_errors=%lu, "
-        "allow_hits=%lu, block_full_hits=%lu, fail_closed=%lu, s2_jobs=%lu, mem=%.1f KB\n",
+        "max_inflight=%u/%u, allow_hits=%lu, block_full_hits=%lu, fail_closed=%lu, "
+        "contended_fc=%lu, s2_jobs=%lu, mem=%.1f KB\n",
         STRESS_FRAMES,
         (unsigned long)ctx.t1_torn_errors,
+        ctx.max_observed_in_flight,
+        q_max,
         (unsigned long)ctx.t1_allow_hits,
         (unsigned long)ctx.t1_block_full_hits,
         (unsigned long)ctx.t1_fail_closed,
+        (unsigned long)ctx.t1_contended_fc,
         (unsigned long)ctx.t3_jobs,
         (double)ips_c11_memory_bytes(st) / 1024.0
     );
@@ -330,6 +404,7 @@ static void test_3thread_spsc_concurrency_stress(void) {
 
 int main(void) {
     test_exact_75bit_no_hash_collision_false_positive();
+    test_uses_left_quota_and_clock_second_chance();
     test_triple_buffer_incremental_authoritative_state();
     test_3thread_spsc_concurrency_stress();
     printf("ALL C11 CONCURRENCY & CACHE TESTS PASSED.\n");

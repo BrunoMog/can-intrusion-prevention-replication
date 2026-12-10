@@ -101,6 +101,7 @@ Thumbs.db
 test
 *.out
 *.exe
+v2/build_test_c11_*
 
 # Arquivos Temporários de Compilação LaTeX
 *.aux

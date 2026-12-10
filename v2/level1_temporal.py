@@ -50,6 +50,15 @@ L1_ZONE_HARD = 2
 L1_MODE_OPEN_PNP = 0
 L1_MODE_PROVISIONED = 1
 
+# Explicit suspect-origin bitmask (replaces ambiguous boolean `_cur_prefix_flagged_s1`)
+SRC_NONE = 0
+SRC_L0_STATIC = 1 << 0
+SRC_R_DT = 1 << 1
+SRC_R_L1 = 1 << 2
+SRC_UNSEEN_ID = 1 << 3
+SRC_SUFFIX_DIV = 1 << 4
+SRC_SHADOW_ADMIT = 1 << 5
+
 _L1_LIB: Optional[ctypes.CDLL] = None
 
 
@@ -104,6 +113,11 @@ def _ensure_l1_lib() -> ctypes.CDLL:
         ctypes.c_void_p, ctypes.c_uint16, ctypes.c_double, ctypes.c_double, f32_p, f32_p
     ]
     lib.level1_register_id.restype = ctypes.c_int32
+
+    lib.level1_register_id_ex.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint16, ctypes.c_double, ctypes.c_double, f32_p, f32_p, ctypes.c_uint8
+    ]
+    lib.level1_register_id_ex.restype = ctypes.c_int32
 
     lib.level1_set_id_thresholds.argtypes = [
         ctypes.c_void_p, ctypes.c_int32, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float
@@ -178,17 +192,19 @@ class Level1TemporalC:
         sigma_dt_ns: float,
         sigma_delta: np.ndarray,
         sigma_ema: np.ndarray,
+        calibrated: bool = True,
     ) -> int:
         sd = np.ascontiguousarray(sigma_delta, dtype=np.float32)
         se = np.ascontiguousarray(sigma_ema, dtype=np.float32)
         slot = int(
-            self._lib.level1_register_id(
+            self._lib.level1_register_id_ex(
                 self._handle,
                 ctypes.c_uint16(can_id & 0x7FF),
                 ctypes.c_double(mu_dt_ns),
                 ctypes.c_double(sigma_dt_ns),
                 sd.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
                 se.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                ctypes.c_uint8(1 if calibrated else 0),
             )
         )
         if slot >= 0:
@@ -319,8 +335,11 @@ def fit_and_calibrate_level0_level1(
     for cid in sorted(int(x) for x in np.unique(tr_ids)):
         idx = np.flatnonzero(tr_ids == cid)
         if len(idx) < 5:
-            # Register in bitmap with uncalibrated defaults (still known ID)
-            l1.register_id(cid, 0.0, 0.0, np.ones(5, dtype=np.float32), np.ones(5, dtype=np.float32))
+            # Register in bitmap explicitly as known-but-uncalibrated (`calibrated=False`):
+            # Phase A & B1 skip fallback parameters and delegate cleanly to global Level 0.
+            l1.register_id(
+                cid, 0.0, 0.0, np.ones(5, dtype=np.float32), np.ones(5, dtype=np.float32), calibrated=False
+            )
             continue
 
         ts_id = tr_ts[idx]
@@ -418,6 +437,9 @@ class Marco1IntegratedPolicy:
         caches: Optional[IpsCachesC11] = None,
         cfg: Optional[ThreeCacheConfig] = None,
         sim_exec_l1_ns: int = 150,
+        enable_shadow_allow_admission: bool = True,
+        allow_l1_payload_hard_block: bool = False,
+        exec_d4_sampler: Optional[Callable[[], int]] = None,
     ) -> None:
         self.art = artifacts
         self.q0 = artifacts.qmodel_l0
@@ -426,35 +448,47 @@ class Marco1IntegratedPolicy:
         self.cfg = cfg or ThreeCacheConfig()
         self.caches = caches or IpsCachesC11(stage2_q_max=self.cfg.stage2_q_max)
         self.sim_exec_l1_ns = int(sim_exec_l1_ns)
+        self.enable_shadow_allow_admission = bool(enable_shadow_allow_admission)
+        self.allow_l1_payload_hard_block = bool(allow_l1_payload_hard_block)
+        self.exec_d4_sampler = exec_d4_sampler
 
         self._buf5 = np.empty(5, dtype=np.uint8)
         self._buf5_ptr = self._buf5.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+        self._seq_offset = 0
 
         # Per-frame state across Phase A -> B1 -> B2 -> C
         self._ra: Optional[Level1PhaseAResultC] = None
         self._cur_allow_hit: bool = False
         self._cur_expected_suffix: int = 0
-        self._cur_prefix_flagged_s1: bool = False
+        self._cur_src_mask: int = SRC_NONE
         self._cur_in_quarantine: bool = False
         self._cur_suffix_diverged: bool = False
-        self._cur_cadence_suspect: bool = False
 
-        # Async Stage-2 heap
-        self._s2_heap: List[Tuple[int, int, int, bytes, bool, bool, bool, int, float]] = []
+        # Async Stage-2 heap:
+        # (done_t, seq, cid, p8, src_mask, is_anom, s2_score)
+        self._s2_heap: List[Tuple[int, int, int, bytes, int, int, float]] = []
         self._s2_pending_keys: Set[Tuple[int, bytes]] = set()
+        self._s2_pending_prefix_cnt: Dict[Tuple[int, bytes], int] = {}
 
         # Telemetry
         self.stage2_dispatches = 0
+        self.stage2_shadow_dispatches = 0
         self.stage2_queue_drops = 0
         self.late_s2_state_skips = 0
         self.allow_hits = 0
         self.block_prefix_hits = 0
         self.block_full_hits = 0
         self.quarantine_hits = 0
+        self.contended_fail_closed = 0
         self.l1_dt_hard_blocks = 0
         self.l1_payload_hard_blocks = 0
         self.l1_unseen_id_blocks = 0
         self.l0_hard_blocks = 0
+
+    def _sample_d4_ns(self) -> int:
+        if self.exec_d4_sampler is not None:
+            return int(self.exec_d4_sampler())
+        return int(self.cfg.sim_exec_d4_ns)
 
     def warmup_from_trace(self, trace_tail_ids: np.ndarray, trace_tail_ts: np.ndarray, trace_tail_pay: np.ndarray) -> None:
         """Warm up temporal Triple Buffers strictly from the tail of Bloco 2 before Bloco 3 starts."""
@@ -463,31 +497,46 @@ class Marco1IntegratedPolicy:
             slot = self.l1.id_to_slot.get(cid, -1)
             if slot >= 0:
                 self.caches.t2_commit_temporal(slot, i + 1, int(trace_tail_ts[i]), trace_tail_pay[i].tobytes())
-        # Shift last_committed_seq? No: simulator starts frame_seq at 1, so we reset seq cleanly via a warmup offset!
-        # Actually, pass frame_seq = 0? No, commit requires seq > last_committed_seq (which starts at 0).
-        # Let's NOT inflate last_committed_seq above 0 if simulator starts frame_seq at 1!
-        # Wait: handled cleanly by passing `seq_offset` inside `on_phase_c_eof`!
         self._seq_offset = len(trace_tail_ids) + 1
 
     def advance_time(self, sim_t_ns: int) -> None:
         while self._s2_heap and self._s2_heap[0][0] <= sim_t_ns:
-            done_t, seq, cid, p8, p_flagged, from_sdiv, from_cad, is_anom, s2_score = heapq.heappop(self._s2_heap)
+            done_t, seq, cid, p8, src_mask, is_anom, s2_score = heapq.heappop(self._s2_heap)
             self._s2_pending_keys.discard((cid, p8))
             p5 = p8[:5]
 
-            self.caches.t2_clear_quarantine(cid, p5)
-            self.caches.t1_quarantine_clear_key(cid, p5)
+            # Clear quarantine ONLY when ALL pending Stage-2 jobs for `(cid, p5)` have finished!
+            pk = (cid, p5)
+            rem_p = self._s2_pending_prefix_cnt.get(pk, 1) - 1
+            if rem_p <= 0:
+                self._s2_pending_prefix_cnt.pop(pk, None)
+                self.caches.t2_clear_quarantine(cid, p5)
+                self.caches.t1_quarantine_clear_key(cid, p5)
+            else:
+                self._s2_pending_prefix_cnt[pk] = rem_p
+
+            from_cad = bool(src_mask & SRC_R_DT)
+            from_shadow = bool(src_mask & SRC_SHADOW_ADMIT)
 
             if is_anom == 0:
                 # Never insert an accelerated-cadence suspect into Cache2_ALLOW
                 if not from_cad:
                     self.caches.t2_insert_allow(cid, p8, done_t + self.cfg.allow_ttl_ns, seq, 64, done_t)
-                slot = self.l1.id_to_slot.get(cid, -1)
-                if slot >= 0 and not self.caches.t2_commit_temporal(slot, seq, done_t, p8):
-                    self.late_s2_state_skips += 1
+                # Shadow-admission frames already committed temporal state at EOF; avoid duplicate skip
+                if not from_shadow:
+                    slot = self.l1.id_to_slot.get(cid, -1)
+                    if slot >= 0 and not self.caches.t2_commit_temporal(slot, seq, done_t, p8):
+                        self.late_s2_state_skips += 1
             else:
-                if s2_score <= self.cfg.tau_block_cache_s2:
-                    if p_flagged and not from_sdiv:
+                # Shadow-admission jobs require high-confidence anomaly (e.g. S2_DOMAIN_VIOL = -0.50)
+                # to admit into Cache2_BLOCK_FULL, preventing marginal iForest_8B FPs from blocking!
+                s2_thr = -0.25 if from_shadow else self.cfg.tau_block_cache_s2
+                if s2_score <= s2_thr:
+                    # Explicit suspect-origin contract: NEVER promote pure cadence (R_dt),
+                    # suffix divergence, or shadow-admit anomalies into Cache2_BLOCK_PREFIX!
+                    prefix_evidence = bool(src_mask & (SRC_L0_STATIC | SRC_UNSEEN_ID | SRC_R_L1))
+                    forbid_prefix = bool(src_mask & (SRC_R_DT | SRC_SUFFIX_DIV | SRC_SHADOW_ADMIT))
+                    if prefix_evidence and not forbid_prefix:
                         self.caches.t2_insert_block_prefix(
                             cid, p5, done_t + self.cfg.block_prefix_ttl_ns, seq, 32, done_t
                         )
@@ -499,9 +548,7 @@ class Marco1IntegratedPolicy:
     def _stage2_queue_full(self) -> bool:
         return len(self._s2_heap) >= self.cfg.stage2_q_max
 
-    def _enqueue_stage2(
-        self, ts_ns: int, seq: int, cid: int, p8: bytes, p_flagged: bool, from_sdiv: bool, from_cad: bool
-    ) -> bool:
+    def _enqueue_stage2(self, ts_ns: int, seq: int, cid: int, p8: bytes, src_mask: int) -> bool:
         key_full = (cid, p8)
         if key_full in self._s2_pending_keys:
             return True
@@ -510,7 +557,11 @@ class Marco1IntegratedPolicy:
             return False
         is_anom, s2_score = self.stage2_eval(cid, p8)
         self._s2_pending_keys.add(key_full)
+        pk = (cid, p8[:5])
+        self._s2_pending_prefix_cnt[pk] = self._s2_pending_prefix_cnt.get(pk, 0) + 1
         self.stage2_dispatches += 1
+        if src_mask & SRC_SHADOW_ADMIT:
+            self.stage2_shadow_dispatches += 1
         heapq.heappush(
             self._s2_heap,
             (
@@ -518,9 +569,7 @@ class Marco1IntegratedPolicy:
                 seq,
                 cid,
                 p8,
-                p_flagged,
-                from_sdiv,
-                from_cad,
+                int(src_mask),
                 int(is_anom),
                 float(s2_score),
             ),
@@ -530,7 +579,6 @@ class Marco1IntegratedPolicy:
     def on_phase_a(self, info: PhaseAInfo) -> Optional[PhaseOutcome]:
         ra = self.l1.eval_phase_a(self.caches, info.can_id, info.ts_ns)
         self._ra = ra
-        # Provisioned Mode: unseen CAN ID blocked immediately at Phase A (< 100 ns!)
         if ra.id_action_zone == L1_ZONE_HARD:
             self.l1_unseen_id_blocks += 1
             return PhaseOutcome(Decision.BLOCK_D4, exec_ns=100, reason="L1_PROVISIONED_UNSEEN_ID")
@@ -539,41 +587,44 @@ class Marco1IntegratedPolicy:
     def on_phase_b1(self, info: PhaseB1Info) -> PhaseOutcome:
         self._cur_allow_hit = False
         self._cur_expected_suffix = 0
-        self._cur_prefix_flagged_s1 = False
+        self._cur_src_mask = SRC_NONE
         self._cur_in_quarantine = False
         self._cur_suffix_diverged = False
-        self._cur_cadence_suspect = False
 
         cid = info.can_id
         p5 = info.prefix_5
         now = info.ts_ns
         ra = self._ra or self.l1.eval_phase_a(self.caches, cid, now)
 
-        # 1. Negative prefix cache (fast O(1))
-        if self.caches.lookup_block_prefix(cid, p5, now).hit:
+        # 1. Negative prefix cache (Fail-Closed on hit OR Seqlock read contention!)
+        r_bp = self.caches.lookup_block_prefix(cid, p5, now)
+        if r_bp.hit:
             self.block_prefix_hits += 1
             return PhaseOutcome(Decision.BLOCK_D4, exec_ns=200, reason="CACHE2_BLOCK_PREFIX")
+        if r_bp.contended:
+            self.contended_fail_closed += 1
+            return PhaseOutcome(Decision.BLOCK_D4, exec_ns=200, reason="CACHE2_BLOCK_PREFIX_CONTENDED_FC")
 
         # 2. Cadence Guard R_dt BEFORE Cache2_ALLOW (prevents Replay/DoS bypass via Cache2_ALLOW!)
         if ra.cadence_zone == L1_ZONE_HARD:
             self.l1_dt_hard_blocks += 1
-            self._cur_prefix_flagged_s1 = True
+            self._cur_src_mask |= SRC_R_DT
             return PhaseOutcome(Decision.BLOCK_D4, exec_ns=self.sim_exec_l1_ns, reason="L1_DT_HARD")
 
         if ra.cadence_zone == L1_ZONE_SOFT:
-            self._cur_cadence_suspect = True
-            self._cur_prefix_flagged_s1 = True
+            self._cur_src_mask |= SRC_R_DT
             if self._stage2_queue_full():
                 self.stage2_queue_drops += 1
                 return PhaseOutcome(Decision.BLOCK_D4, exec_ns=self.sim_exec_l1_ns, reason="L1_DT_QUEUE_FAIL_CLOSED")
             return PhaseOutcome(Decision.SOFT_SUSPECT, exec_ns=self.sim_exec_l1_ns, reason="L1_DT_SOFT")
 
-        # 3. Quarantine check (PENDING_SUFFIX_AUDIT)
+        # 3. Quarantine check (PENDING_SUFFIX_AUDIT; Fail-Closed/inspect on contention!)
         in_local_q = self.caches.t1_quarantine_check(cid, p5, now)
         r_c1 = self.caches.lookup_quarantine(cid, p5, now)
-        if in_local_q or (r_c1.hit and r_c1.state_code == IPS_C1_PENDING_SUFFIX):
+        if in_local_q or r_c1.contended or (r_c1.hit and r_c1.state_code == IPS_C1_PENDING_SUFFIX):
             self.quarantine_hits += 1
             self._cur_in_quarantine = True
+            self._cur_src_mask |= SRC_SUFFIX_DIV
             if self.cfg.strict_quarantine_block or self._stage2_queue_full():
                 if self._stage2_queue_full():
                     self.stage2_queue_drops += 1
@@ -594,29 +645,39 @@ class Marco1IntegratedPolicy:
         d_q8 = int(self.q0._lib.quant_iforest_depth_sum_q8_one(self.q0._handle, self._buf5_ptr))
         if d_q8 < self.art.tau_l0_hard_q8:
             z0 = L1_ZONE_HARD
+            self._cur_src_mask |= SRC_L0_STATIC
         elif d_q8 < self.art.tau_l0_safe_q8:
             z0 = L1_ZONE_SOFT
+            self._cur_src_mask |= SRC_L0_STATIC
         else:
             z0 = L1_ZONE_SAFE
 
         rb = self.l1.eval_phase_b1(self.caches, ra.slot, ra.g_eff, p5)
-        # Anti-Latch-Up Invariant: stateful payload detector R_L1 NEVER triggers unverified
-        # Mode-A HARD_BLOCK (which would freeze last_payload/EMA permanently on a legitimate
-        # regime shift). Any R_L1 alert routes to SOFT_SUSPECT for Stage-2 adjudication!
         z1_raw = int(rb.l1_zone) if rb.warmed_up else L1_ZONE_SAFE
-        z1 = L1_ZONE_SOFT if z1_raw >= L1_ZONE_SOFT else L1_ZONE_SAFE
-        z_unseen = int(ra.id_action_zone)  # SOFT in Open Mode if unseen
+        if z1_raw >= L1_ZONE_SOFT:
+            self._cur_src_mask |= SRC_R_L1
+        if self.allow_l1_payload_hard_block:
+            # Counterfactual ablation ONLY: allows unverified stateful L1 HARD_BLOCK (exposes latch-up!)
+            z1 = z1_raw
+        else:
+            # Anti-Latch-Up Invariant: stateful payload detector R_L1 routes ONLY to SOFT_SUSPECT
+            z1 = L1_ZONE_SOFT if z1_raw >= L1_ZONE_SOFT else L1_ZONE_SAFE
 
-        exec_ns = self.cfg.sim_exec_d4_ns + self.sim_exec_l1_ns
+        z_unseen = int(ra.id_action_zone)  # SOFT in Open Mode if unseen
+        if z_unseen >= L1_ZONE_SOFT:
+            self._cur_src_mask |= SRC_UNSEEN_ID
+
+        exec_ns = self._sample_d4_ns() + self.sim_exec_l1_ns
         z_max = max(z0, z1, z_unseen)
 
         if z_max == L1_ZONE_HARD:
-            self._cur_prefix_flagged_s1 = True
-            self.l0_hard_blocks += 1
-            return PhaseOutcome(Decision.BLOCK_D4, exec_ns=exec_ns, reason="L0_HARD")
+            if z0 == L1_ZONE_HARD:
+                self.l0_hard_blocks += 1
+                return PhaseOutcome(Decision.BLOCK_D4, exec_ns=exec_ns, reason="L0_HARD")
+            self.l1_payload_hard_blocks += 1
+            return PhaseOutcome(Decision.BLOCK_D4, exec_ns=exec_ns, reason="L1_PAYLOAD_HARD_ABLATION")
 
         if z_max == L1_ZONE_SOFT:
-            self._cur_prefix_flagged_s1 = True
             if self._stage2_queue_full():
                 self.stage2_queue_drops += 1
                 return PhaseOutcome(Decision.BLOCK_D4, exec_ns=exec_ns, reason="S2_QUEUE_FAIL_CLOSED", stage2_queue_drop=True)
@@ -628,18 +689,23 @@ class Marco1IntegratedPolicy:
         cid = info.can_id
         p8 = info.payload_8
         now = info.ts_ns
-        seq = info.frame_seq + getattr(self, "_seq_offset", 0)
+        seq = info.frame_seq + self._seq_offset
 
-        # 1. Exact 75-bit Cache2_BLOCK_FULL pre-EOF at D7
-        if self.caches.lookup_block_full(cid, p8, now).hit:
+        # 1. Exact 75-bit Cache2_BLOCK_FULL pre-EOF at D7 (Fail-Closed on hit OR Seqlock contention!)
+        r_bf = self.caches.lookup_block_full(cid, p8, now)
+        if r_bf.hit:
             self.block_full_hits += 1
             return PhaseOutcome(Decision.BLOCK_D7, exec_ns=self.cfg.sim_exec_d7_ns, reason="CACHE2_BLOCK_FULL_75B")
+        if r_bf.contended:
+            self.contended_fail_closed += 1
+            return PhaseOutcome(Decision.BLOCK_D7, exec_ns=self.cfg.sim_exec_d7_ns, reason="CACHE2_BLOCK_FULL_CONTENDED_FC")
 
         # 2. Mandatory Cache2_ALLOW suffix audit at D7
         if self._cur_allow_hit:
             rx_suf = (p8[5] << 16) | (p8[6] << 8) | p8[7]
             if rx_suf != self._cur_expected_suffix:
                 self._cur_suffix_diverged = True
+                self._cur_src_mask |= SRC_SUFFIX_DIV
                 self.caches.t1_quarantine_add(cid, p8[:5], now + self.cfg.quarantine_ttl_ns)
                 self.caches.t2_revoke_allow(cid, p8[:5])
                 self.caches.t2_set_quarantine(
@@ -671,27 +737,29 @@ class Marco1IntegratedPolicy:
         cid = info.can_id
         p8 = info.payload_8
         now = info.ts_ns
-        seq = info.frame_seq + getattr(self, "_seq_offset", 0)
+        seq = info.frame_seq + self._seq_offset
 
         if (
             self._cur_suffix_diverged
             or self._cur_in_quarantine
             or info.b1_decision == Decision.SOFT_SUSPECT
         ):
-            self._enqueue_stage2(
-                ts_ns=now,
-                seq=seq,
-                cid=cid,
-                p8=p8,
-                p_flagged=self._cur_prefix_flagged_s1,
-                from_sdiv=(self._cur_suffix_diverged or self._cur_in_quarantine),
-                from_cad=self._cur_cadence_suspect,
-            )
+            self._enqueue_stage2(ts_ns=now, seq=seq, cid=cid, p8=p8, src_mask=self._cur_src_mask)
             return
 
         slot = self.l1.id_to_slot.get(cid, -1)
         if slot >= 0 and not self.caches.t2_commit_temporal(slot, seq, now, p8):
             self.late_s2_state_skips += 1
+
+        # Best-effort Stage-2-validated shadow admission into Cache2_ALLOW for clean misses
+        # (only when queue < 50% full -> never competes with priority suspects or triggers Fail-Closed!)
+        if (
+            self.enable_shadow_allow_admission
+            and not self._cur_allow_hit
+            and info.b1_decision == Decision.ALLOW
+            and len(self._s2_heap) < (self.cfg.stage2_q_max // 2)
+        ):
+            self._enqueue_stage2(ts_ns=now, seq=seq, cid=cid, p8=p8, src_mask=SRC_SHADOW_ADMIT)
 
     def on_wire_abort(self, frame_seq: int, ts_ns: int, can_id: int, aborted_at: str) -> None:
         pass
@@ -699,12 +767,14 @@ class Marco1IntegratedPolicy:
     def get_policy_counters(self) -> Dict[str, int]:
         return {
             "stage2_dispatches": self.stage2_dispatches,
+            "stage2_shadow_dispatches": self.stage2_shadow_dispatches,
             "stage2_queue_drops": self.stage2_queue_drops,
             "late_s2_state_skips": self.late_s2_state_skips,
             "allow_hits": self.allow_hits,
             "block_prefix_hits": self.block_prefix_hits,
             "block_full_hits": self.block_full_hits,
             "quarantine_hits": self.quarantine_hits,
+            "contended_fail_closed": self.contended_fail_closed,
             "l1_dt_hard_blocks": self.l1_dt_hard_blocks,
             "l1_payload_hard_blocks": self.l1_payload_hard_blocks,
             "l1_unseen_id_blocks": self.l1_unseen_id_blocks,

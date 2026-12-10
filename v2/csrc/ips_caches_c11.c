@@ -159,30 +159,43 @@ static inline void pack_full75_words(
 
 static int cache_table_init(IpsCacheTable *tbl, uint32_t req_sets) {
     uint32_t sets = next_pow2(req_sets > 0u ? req_sets : 16u);
+    size_t n_slots = (size_t)sets * IPS_CACHE_WAYS;
     tbl->num_sets = sets;
     tbl->set_mask = sets - 1u;
-    tbl->slots = (IpsAtomicSlot32 *)alloc_aligned64((size_t)sets * IPS_CACHE_WAYS * sizeof(IpsAtomicSlot32));
+    tbl->slots = (IpsAtomicSlot32 *)alloc_aligned64(n_slots * sizeof(IpsAtomicSlot32));
+    tbl->ref_bits = (_Atomic uint8_t *)alloc_aligned64(n_slots * sizeof(_Atomic uint8_t));
+    tbl->uses_rem = (_Atomic uint32_t *)alloc_aligned64(n_slots * sizeof(_Atomic uint32_t));
     tbl->clock_hands = (uint8_t *)calloc(sets, sizeof(uint8_t));
-    if (!tbl->slots || !tbl->clock_hands) {
+    if (!tbl->slots || !tbl->ref_bits || !tbl->uses_rem || !tbl->clock_hands) {
         free(tbl->slots);
+        free(tbl->ref_bits);
+        free(tbl->uses_rem);
         free(tbl->clock_hands);
         tbl->slots = NULL;
+        tbl->ref_bits = NULL;
+        tbl->uses_rem = NULL;
         tbl->clock_hands = NULL;
         return 0;
     }
-    for (size_t i = 0; i < (size_t)sets * IPS_CACHE_WAYS; i++) {
+    for (size_t i = 0; i < n_slots; i++) {
         atomic_init(&tbl->slots[i].seq_ver, 0u);
         for (size_t j = 0; j < 7u; j++) {
             atomic_init(&tbl->slots[i].words[j], 0u);
         }
+        atomic_init(&tbl->ref_bits[i], 0u);
+        atomic_init(&tbl->uses_rem[i], 0u);
     }
     return 1;
 }
 
 static void cache_table_free(IpsCacheTable *tbl) {
     free(tbl->slots);
+    free(tbl->ref_bits);
+    free(tbl->uses_rem);
     free(tbl->clock_hands);
     tbl->slots = NULL;
+    tbl->ref_bits = NULL;
+    tbl->uses_rem = NULL;
     tbl->clock_hands = NULL;
 }
 
@@ -293,7 +306,10 @@ void ips_c11_destroy(IpsC11State *st) {
 }
 
 static size_t table_bytes(const IpsCacheTable *tbl) {
-    return (size_t)tbl->num_sets * IPS_CACHE_WAYS * sizeof(IpsAtomicSlot32)
+    size_t n_slots = (size_t)tbl->num_sets * IPS_CACHE_WAYS;
+    return n_slots * sizeof(IpsAtomicSlot32)
+         + n_slots * sizeof(_Atomic uint8_t)
+         + n_slots * sizeof(_Atomic uint32_t)
          + (size_t)tbl->num_sets * sizeof(uint8_t);
 }
 
@@ -315,18 +331,34 @@ size_t ips_c11_memory_bytes(const IpsC11State *st) {
  * Thread 1 Lookups (Read-Only, Lock-Free Atomic-Word Seqlock)
  * ============================================================================ */
 
+/* Lock-free atomic quota decrement: returns 1 + remaining uses if quota > 0, else 0 (exhausted). */
+static inline int consume_slot_use(_Atomic uint32_t *uses_cell, uint16_t *out_rem) {
+    uint32_t cur = atomic_load_explicit(uses_cell, memory_order_acquire);
+    while (cur > 0u) {
+        if (atomic_compare_exchange_weak_explicit(
+                uses_cell, &cur, cur - 1u, memory_order_acq_rel, memory_order_acquire)) {
+            *out_rem = (uint16_t)((cur - 1u) > 0xFFFFu ? 0xFFFFu : (cur - 1u));
+            return 1;
+        }
+    }
+    *out_rem = 0u;
+    return 0;
+}
+
 static IpsLookupResult lookup_prefix_table(
     const IpsCacheTable *tbl,
     uint16_t             can_id,
     const uint8_t        d5[5],
-    uint64_t             now_ns
+    uint64_t             now_ns,
+    int                  consume_use
 ) {
     IpsLookupResult res;
     memset(&res, 0, sizeof(res));
 
     uint64_t key51 = ips_pack_prefix51(can_id, d5);
     uint32_t set_idx = hash_prefix51_set(key51, tbl->set_mask);
-    const IpsAtomicSlot32 *base = tbl->slots + ((size_t)set_idx * IPS_CACHE_WAYS);
+    size_t base_idx = (size_t)set_idx * IPS_CACHE_WAYS;
+    const IpsAtomicSlot32 *base = tbl->slots + base_idx;
 
     uint32_t w[7];
     for (uint32_t way = 0; way < IPS_CACHE_WAYS; way++) {
@@ -338,12 +370,27 @@ static IpsLookupResult lookup_prefix_table(
         if (unpack_prefix_key51(w) != key51) continue;
 
         uint64_t exp_ns = unpack_u64_pair(w[3], w[4]);
-        if (now_ns > exp_ns) continue; /* Lazy expiration */
+        if (now_ns > exp_ns) continue; /* Lazy TTL expiration */
+
+        size_t sidx = base_idx + (size_t)way;
+        uint16_t rem_u = 0u;
+        if (consume_use) {
+            if (!consume_slot_use(&tbl->uses_rem[sidx], &rem_u)) {
+                continue; /* Exhausted uses_left quota */
+            }
+        } else {
+            uint32_t cur_u = atomic_load_explicit(&tbl->uses_rem[sidx], memory_order_acquire);
+            rem_u = (uint16_t)(cur_u > 0xFFFFu ? 0xFFFFu : cur_u);
+        }
+
+        /* Mark Clock second-chance bit atomically (zero data race in ISO C11) */
+        atomic_store_explicit(&tbl->ref_bits[sidx], 1u, memory_order_relaxed);
 
         res.hit = 1u;
+        res.contended = 0u;
         res.state_code = unpack_prefix_state(w);
         res.suffix_u24 = unpack_prefix_suffix24(w);
-        res.uses_left = unpack_prefix_uses(w);
+        res.uses_left = rem_u;
         res.expires_ns = exp_ns;
         res.committed_seq = unpack_u64_pair(w[5], w[6]);
         return res;
@@ -357,7 +404,7 @@ IpsLookupResult ips_c11_lookup_allow(
     const uint8_t      d5[5],
     uint64_t           now_ns
 ) {
-    return lookup_prefix_table(&st->cache2_allow, can_id, d5, now_ns);
+    return lookup_prefix_table(&st->cache2_allow, can_id, d5, now_ns, 1);
 }
 
 IpsLookupResult ips_c11_lookup_block_prefix(
@@ -366,7 +413,7 @@ IpsLookupResult ips_c11_lookup_block_prefix(
     const uint8_t      d5[5],
     uint64_t           now_ns
 ) {
-    return lookup_prefix_table(&st->cache2_block_prefix, can_id, d5, now_ns);
+    return lookup_prefix_table(&st->cache2_block_prefix, can_id, d5, now_ns, 1);
 }
 
 IpsLookupResult ips_c11_lookup_quarantine(
@@ -375,7 +422,7 @@ IpsLookupResult ips_c11_lookup_quarantine(
     const uint8_t      d5[5],
     uint64_t           now_ns
 ) {
-    return lookup_prefix_table(&st->cache1_quarantine, can_id, d5, now_ns);
+    return lookup_prefix_table(&st->cache1_quarantine, can_id, d5, now_ns, 0);
 }
 
 IpsLookupResult ips_c11_lookup_block_full(
@@ -390,7 +437,8 @@ IpsLookupResult ips_c11_lookup_block_full(
     uint16_t id11 = (uint16_t)(can_id & 0x7FFu);
     uint64_t pay64 = ips_pack_payload64(d8);
     uint32_t set_idx = hash_full75_set(id11, pay64, st->cache2_block_full.set_mask);
-    const IpsAtomicSlot32 *base = st->cache2_block_full.slots + ((size_t)set_idx * IPS_CACHE_WAYS);
+    size_t base_idx = (size_t)set_idx * IPS_CACHE_WAYS;
+    const IpsAtomicSlot32 *base = st->cache2_block_full.slots + base_idx;
 
     uint32_t w[7];
     for (uint32_t way = 0; way < IPS_CACHE_WAYS; way++) {
@@ -409,8 +457,17 @@ IpsLookupResult ips_c11_lookup_block_full(
         uint64_t exp_ns = unpack_u64_pair(w[3], w[4]);
         if (now_ns > exp_ns) continue;
 
+        size_t sidx = base_idx + (size_t)way;
+        uint16_t rem_u = 0u;
+        if (!consume_slot_use(&st->cache2_block_full.uses_rem[sidx], &rem_u)) {
+            continue; /* Exhausted uses_left quota */
+        }
+
+        atomic_store_explicit(&st->cache2_block_full.ref_bits[sidx], 1u, memory_order_relaxed);
+
         res.hit = 1u;
-        res.uses_left = (uint16_t)(w[2] >> 16);
+        res.contended = 0u;
+        res.uses_left = rem_u;
         res.expires_ns = exp_ns;
         res.committed_seq = unpack_u64_pair(w[5], w[6]);
         return res;
@@ -475,6 +532,58 @@ uint32_t ips_c11_stage2_in_flight(const IpsC11State *st) {
     return atomic_load_explicit(&st->stage2_in_flight, memory_order_acquire);
 }
 
+int ips_c11_try_reserve_stage2_slot(IpsC11State *st) {
+    uint32_t cur = atomic_load_explicit(&st->stage2_in_flight, memory_order_acquire);
+    while (cur < st->stage2_q_max) {
+        if (atomic_compare_exchange_weak_explicit(
+                &st->stage2_in_flight, &cur, cur + 1u, memory_order_acq_rel, memory_order_acquire)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void ips_c11_release_stage2_slot(IpsC11State *st) {
+    uint32_t cur = atomic_load_explicit(&st->stage2_in_flight, memory_order_acquire);
+    while (cur > 0u) {
+        if (atomic_compare_exchange_weak_explicit(
+                &st->stage2_in_flight, &cur, cur - 1u, memory_order_acq_rel, memory_order_acquire)) {
+            return;
+        }
+    }
+}
+
+void ips_c11_test_set_slot_contended(
+    IpsC11State  *st,
+    int32_t       table_kind,
+    uint16_t      can_id,
+    const uint8_t d8[8],
+    int           make_odd
+) {
+    IpsCacheTable *tbl = NULL;
+    uint32_t set_idx = 0u;
+    if (table_kind == 0) {
+        tbl = &st->cache2_allow;
+        set_idx = hash_prefix51_set(ips_pack_prefix51(can_id, d8), tbl->set_mask);
+    } else if (table_kind == 1) {
+        tbl = &st->cache2_block_prefix;
+        set_idx = hash_prefix51_set(ips_pack_prefix51(can_id, d8), tbl->set_mask);
+    } else if (table_kind == 2) {
+        tbl = &st->cache2_block_full;
+        set_idx = hash_full75_set((uint16_t)(can_id & 0x7FFu), ips_pack_payload64(d8), tbl->set_mask);
+    } else {
+        tbl = &st->cache1_quarantine;
+        set_idx = hash_prefix51_set(ips_pack_prefix51(can_id, d8), tbl->set_mask);
+    }
+    IpsAtomicSlot32 *slot = &tbl->slots[(size_t)set_idx * IPS_CACHE_WAYS];
+    uint32_t v = atomic_load_explicit(&slot->seq_ver, memory_order_relaxed);
+    if (make_odd) {
+        atomic_store_explicit(&slot->seq_ver, (v | 1u), memory_order_release);
+    } else {
+        atomic_store_explicit(&slot->seq_ver, (v & ~1u) + 2u, memory_order_release);
+    }
+}
+
 /* ============================================================================
  * Thread 2 Sole-Writer Operations (4-Way Clock Eviction + Authoritative State)
  * ============================================================================ */
@@ -492,12 +601,13 @@ static void insert_prefix_table(
 ) {
     uint64_t key51 = ips_pack_prefix51(can_id, d5);
     uint32_t set_idx = hash_prefix51_set(key51, tbl->set_mask);
-    IpsAtomicSlot32 *base = tbl->slots + ((size_t)set_idx * IPS_CACHE_WAYS);
+    size_t base_idx = (size_t)set_idx * IPS_CACHE_WAYS;
+    IpsAtomicSlot32 *base = tbl->slots + base_idx;
 
     uint32_t new_w[7];
     pack_prefix_words(key51, 1u, 1u, state_code, suffix_u24, uses_left, expires_ns, committed_seq, new_w);
 
-    /* Pass 1: update existing key in place, or pick first empty/expired slot */
+    /* Pass 1: update existing key in place, or pick first empty/expired/exhausted slot */
     int free_way = -1;
     uint32_t cur_w[7];
     for (uint32_t way = 0; way < IPS_CACHE_WAYS; way++) {
@@ -506,36 +616,40 @@ static void insert_prefix_table(
         }
         uint8_t valid = unpack_prefix_valid(cur_w);
         uint64_t exp = unpack_u64_pair(cur_w[3], cur_w[4]);
+        uint32_t u_rem = atomic_load_explicit(&tbl->uses_rem[base_idx + way], memory_order_relaxed);
         if (valid && unpack_prefix_key51(cur_w) == key51) {
+            atomic_store_explicit(&tbl->uses_rem[base_idx + way], (uint32_t)uses_left, memory_order_release);
+            atomic_store_explicit(&tbl->ref_bits[base_idx + way], 1u, memory_order_relaxed);
             seqlock_write_slot(&base[way], new_w);
             return;
         }
-        if ((!valid || now_ns > exp) && free_way < 0) {
+        if ((!valid || now_ns > exp || u_rem == 0u) && free_way < 0) {
             free_way = (int)way;
         }
     }
 
     if (free_way >= 0) {
+        size_t sidx = base_idx + (size_t)free_way;
+        atomic_store_explicit(&tbl->uses_rem[sidx], (uint32_t)uses_left, memory_order_release);
+        atomic_store_explicit(&tbl->ref_bits[sidx], 1u, memory_order_relaxed);
         seqlock_write_slot(&base[free_way], new_w);
         return;
     }
 
-    /* Pass 2: 4-Way Clock eviction */
+    /* Pass 2: True 4-Way Clock eviction using separate C11 atomic ref_bits (updated on hits!) */
     uint8_t hand = tbl->clock_hands[set_idx] & 0x03u;
     for (uint32_t step = 0; step < IPS_CACHE_WAYS + 1u; step++) {
-        uint32_t w1 = atomic_load_explicit(&base[hand].words[1], memory_order_relaxed);
-        uint8_t ref = (uint8_t)((w1 >> 20) & 1u);
+        size_t sidx = base_idx + (size_t)hand;
+        uint8_t ref = atomic_load_explicit(&tbl->ref_bits[sidx], memory_order_relaxed);
         if (!ref || step == IPS_CACHE_WAYS) {
+            atomic_store_explicit(&tbl->uses_rem[sidx], (uint32_t)uses_left, memory_order_release);
+            atomic_store_explicit(&tbl->ref_bits[sidx], 1u, memory_order_relaxed);
             seqlock_write_slot(&base[hand], new_w);
             tbl->clock_hands[set_idx] = (uint8_t)((hand + 1u) & 0x03u);
             return;
         }
-        /* Clear ref_bit atomically via seqlock-safe write */
-        for (size_t j = 0; j < 7u; j++) {
-            cur_w[j] = atomic_load_explicit(&base[hand].words[j], memory_order_relaxed);
-        }
-        cur_w[1] &= ~(1u << 20);
-        seqlock_write_slot(&base[hand], cur_w);
+        /* Second chance: clear ref_bit atomically without disturbing Seqlock readers */
+        atomic_store_explicit(&tbl->ref_bits[sidx], 0u, memory_order_relaxed);
         hand = (uint8_t)((hand + 1u) & 0x03u);
     }
 }
@@ -543,7 +657,8 @@ static void insert_prefix_table(
 static void revoke_prefix_table(IpsCacheTable *tbl, uint16_t can_id, const uint8_t d5[5]) {
     uint64_t key51 = ips_pack_prefix51(can_id, d5);
     uint32_t set_idx = hash_prefix51_set(key51, tbl->set_mask);
-    IpsAtomicSlot32 *base = tbl->slots + ((size_t)set_idx * IPS_CACHE_WAYS);
+    size_t base_idx = (size_t)set_idx * IPS_CACHE_WAYS;
+    IpsAtomicSlot32 *base = tbl->slots + base_idx;
 
     uint32_t cur_w[7];
     uint32_t zero_w[7] = {0, 0, 0, 0, 0, 0, 0};
@@ -552,6 +667,8 @@ static void revoke_prefix_table(IpsCacheTable *tbl, uint16_t can_id, const uint8
             cur_w[j] = atomic_load_explicit(&base[way].words[j], memory_order_relaxed);
         }
         if (unpack_prefix_valid(cur_w) && unpack_prefix_key51(cur_w) == key51) {
+            atomic_store_explicit(&tbl->uses_rem[base_idx + way], 0u, memory_order_release);
+            atomic_store_explicit(&tbl->ref_bits[base_idx + way], 0u, memory_order_relaxed);
             seqlock_write_slot(&base[way], zero_w);
         }
     }
@@ -603,7 +720,8 @@ void ips_c11_t2_insert_block_full(
     uint16_t id11 = (uint16_t)(can_id & 0x7FFu);
     uint64_t pay64 = ips_pack_payload64(d8);
     uint32_t set_idx = hash_full75_set(id11, pay64, tbl->set_mask);
-    IpsAtomicSlot32 *base = tbl->slots + ((size_t)set_idx * IPS_CACHE_WAYS);
+    size_t base_idx = (size_t)set_idx * IPS_CACHE_WAYS;
+    IpsAtomicSlot32 *base = tbl->slots + base_idx;
 
     uint32_t new_w[7];
     pack_full75_words(id11, pay64, 1u, 1u, uses_left, expires_ns, committed_seq, new_w);
@@ -618,17 +736,23 @@ void ips_c11_t2_insert_block_full(
         uint16_t slot_id = (uint16_t)(cur_w[2] & 0x7FFu);
         uint64_t slot_pay = unpack_u64_pair(cur_w[0], cur_w[1]);
         uint64_t exp = unpack_u64_pair(cur_w[3], cur_w[4]);
+        uint32_t u_rem = atomic_load_explicit(&tbl->uses_rem[base_idx + way], memory_order_relaxed);
         if (valid && slot_id == id11 && slot_pay == pay64) {
+            atomic_store_explicit(&tbl->uses_rem[base_idx + way], (uint32_t)uses_left, memory_order_release);
+            atomic_store_explicit(&tbl->ref_bits[base_idx + way], 1u, memory_order_relaxed);
             seqlock_write_slot(&base[way], new_w);
             st->block_full_inserts++;
             return;
         }
-        if ((!valid || now_ns > exp) && free_way < 0) {
+        if ((!valid || now_ns > exp || u_rem == 0u) && free_way < 0) {
             free_way = (int)way;
         }
     }
 
     if (free_way >= 0) {
+        size_t sidx = base_idx + (size_t)free_way;
+        atomic_store_explicit(&tbl->uses_rem[sidx], (uint32_t)uses_left, memory_order_release);
+        atomic_store_explicit(&tbl->ref_bits[sidx], 1u, memory_order_relaxed);
         seqlock_write_slot(&base[free_way], new_w);
         st->block_full_inserts++;
         return;
@@ -636,19 +760,17 @@ void ips_c11_t2_insert_block_full(
 
     uint8_t hand = tbl->clock_hands[set_idx] & 0x03u;
     for (uint32_t step = 0; step < IPS_CACHE_WAYS + 1u; step++) {
-        uint32_t w2 = atomic_load_explicit(&base[hand].words[2], memory_order_relaxed);
-        uint8_t ref = (uint8_t)((w2 >> 12) & 1u);
+        size_t sidx = base_idx + (size_t)hand;
+        uint8_t ref = atomic_load_explicit(&tbl->ref_bits[sidx], memory_order_relaxed);
         if (!ref || step == IPS_CACHE_WAYS) {
+            atomic_store_explicit(&tbl->uses_rem[sidx], (uint32_t)uses_left, memory_order_release);
+            atomic_store_explicit(&tbl->ref_bits[sidx], 1u, memory_order_relaxed);
             seqlock_write_slot(&base[hand], new_w);
             tbl->clock_hands[set_idx] = (uint8_t)((hand + 1u) & 0x03u);
             st->block_full_inserts++;
             return;
         }
-        for (size_t j = 0; j < 7u; j++) {
-            cur_w[j] = atomic_load_explicit(&base[hand].words[j], memory_order_relaxed);
-        }
-        cur_w[2] &= ~(1u << 12);
-        seqlock_write_slot(&base[hand], cur_w);
+        atomic_store_explicit(&tbl->ref_bits[sidx], 0u, memory_order_relaxed);
         hand = (uint8_t)((hand + 1u) & 0x03u);
     }
 }

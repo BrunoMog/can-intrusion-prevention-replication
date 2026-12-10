@@ -66,7 +66,18 @@ Level1Engine *level1_create(uint8_t id_mode, uint8_t g_max, float beta_ema, floa
 void level1_destroy(Level1Engine *eng);
 size_t level1_memory_bytes(const Level1Engine *eng);
 
-/* Register a known CAN ID from Bloco 1 training (returns assigned slot [0..127] or -1 if full). */
+/* Register a known CAN ID from Bloco 1 training (returns assigned slot [0..127] or -1 if full).
+ * Capacity is checked BEFORE marking `id_seen` so overflow IDs never pollute Provisioned whitelist. */
+int32_t level1_register_id_ex(
+    Level1Engine *eng,
+    uint16_t      can_id,
+    double        mu_dt_ns,
+    double        sigma_dt_ns,
+    const float   sigma_delta[5],
+    const float   sigma_ema[5],
+    uint8_t       calibrated
+);
+
 int32_t level1_register_id(
     Level1Engine *eng,
     uint16_t      can_id,

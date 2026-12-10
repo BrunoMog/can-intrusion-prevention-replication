@@ -34,6 +34,7 @@ from datasets_chrono import (
     inject_in_cadence_stale_replay_attack,
     inject_in_range_gradual_ramp_attack,
     inject_in_range_step_attack,
+    inject_suffix_only_attack,
     load_car_hacking_chrono,
     load_opel_astra_chrono,
     load_speedometer_chrono,
@@ -55,7 +56,11 @@ from level2_predictor import (
     fit_level2_mlp_perid,
     fit_level2_mlp_shared,
 )
-from run_step1d_marco1_eval import CalibratedStage2Hybrid
+from run_step1d_marco1_eval import (
+    CalibratedStage2Hybrid,
+    EmpiricalLatencySampler,
+    _measure_l0_latency_profile,
+)
 from sim_can_v2 import SimConfigV2, run_can_simulation_v2
 
 
@@ -80,6 +85,8 @@ def _fit_family_models(sp: ChronoSplit) -> Dict[str, Any]:
     mlp_shared, sr_ms = fit_level2_mlp_shared(sp.train, id_to_slot, epochs=25)
     calibrate_level2_on_bloco2(sp, art_l1, mlp_shared, sr_ms, alpha_soft_l2=0.005)
 
+    lat_vec, lat_summary = _measure_l0_latency_profile(art_l1.qmodel_l0, sp.cal.payload)
+
     return {
         "art_l1": art_l1,
         "s2_static": s2_static,
@@ -88,6 +95,8 @@ def _fit_family_models(sp: ChronoSplit) -> Dict[str, Any]:
         "ar4_i16": ar4_i16,
         "mlp_perid": mlp_perid,
         "mlp_shared": mlp_shared,
+        "lat_vec": lat_vec,
+        "lat_summary": lat_summary,
     }
 
 
@@ -113,16 +122,23 @@ def main() -> None:
         oa_ben.cal,
         inject_in_cadence_stale_replay_attack(oa_ben.test, target_can_id=0x0C5, target_byte=1, n_bursts=5, burst_len=25, lookback_frames=300),
     )
+    oa_suffix = ChronoSplit(
+        "OpelAstra_suffix_only",
+        oa_ben.train,
+        oa_ben.cal,
+        inject_suffix_only_attack(oa_ben.test, n_bursts=5, burst_len=20),
+    )
     oa_replay = load_opel_astra_chrono("replay", train_frac=0.75, max_train_cal_frames=120_000, max_test_frames=220_000)
     oa_dos = load_opel_astra_chrono("dosattack", train_frac=0.75, max_train_cal_frames=120_000, max_test_frames=180_000)
     speedo = load_speedometer_chrono(train_frac=0.75)
     fuzz = load_car_hacking_chrono("Fuzzing", n_train_normal=90_000, n_cal_normal=30_000, n_test_frames=100_000)
 
-    for sp in (oa_step, oa_ramp, oa_inrep):
+    for sp in (oa_step, oa_ramp, oa_inrep, oa_suffix):
         sp.verify_no_leakage()
 
     scenarios: List[Tuple[str, ChronoSplit, str, bool]] = [
         ("OpelAstra_benign_only", oa_ben, "oa", True),
+        ("OpelAstra_suffix_only", oa_suffix, "oa", False),
         ("OpelAstra_inrange_step", oa_step, "oa", False),
         ("OpelAstra_inrange_ramp", oa_ramp, "oa", False),
         ("OpelAstra_incadence_rep", oa_inrep, "oa", False),
@@ -164,16 +180,23 @@ def main() -> None:
             ("Marco2_MLP_Shared_k2", "m2", fm["mlp_shared"], 2),
         ]
 
-        sc_out: Dict[str, Any] = {"runs": {}, "multi_ecu8": {}}
+        sc_out: Dict[str, Any] = {
+            "l0_measured_latency_ns": fm["lat_summary"],
+            "runs": {},
+            "multi_ecu8": {},
+        }
 
         for pname, kind, l2_obj, k_conf in policy_specs:
             caches = IpsCachesC11(allow_sets=128, block_prefix_sets=64, block_full_sets=64, c1_quar_sets=64, stage2_q_max=64)
+            lat_sampler = EmpiricalLatencySampler(fm["lat_vec"])
             if kind == "m1":
                 pol: Any = Marco1IntegratedPolicy(
                     fm["art_l1"],
                     stage2_eval=fm["s2_static"].eval_one,
                     caches=caches,
                     cfg=ThreeCacheConfig(tau_block_cache_s2=-0.01),
+                    enable_shadow_allow_admission=True,
+                    exec_d4_sampler=lat_sampler,
                 )
             else:
                 pol = Marco2IntegratedPolicy(
@@ -182,12 +205,22 @@ def main() -> None:
                     l2_eng=l2_obj,
                     caches=caches,
                     cfg=Marco2Config(k_confirm_block=k_conf, id_traj_guard_ttl_ns=30_000_000, enable_id_traj_guard=True),
+                    enable_shadow_allow_admission=True,
+                    exec_d4_sampler=lat_sampler,
                 )
             pol.warmup_from_trace(w_ids, w_ts, w_pay)
             sim_cfg = SimConfigV2(name=pname, hw_overhead_ns=10_000, ecu_map=None, separate_attacker_ecu=True)
             m = run_can_simulation_v2(sp.test, pol, sim_cfg)
             d = m.to_dict()
             d["policy_telemetry"] = pol.get_policy_counters()
+            l2_b = int(l2_obj.memory_bytes) if l2_obj is not None else 0
+            d["memory_breakdown_bytes"] = {
+                "l0_bytes": fm["art_l1"].qmodel_l0.memory_bytes,
+                "l1_bytes": fm["art_l1"].l1_engine.memory_bytes,
+                "caches_c11_bytes": caches.memory_bytes,
+                "l2_bytes": l2_b,
+                "total_bytes": fm["art_l1"].qmodel_l0.memory_bytes + fm["art_l1"].l1_engine.memory_bytes + caches.memory_bytes + l2_b,
+            }
             sc_out["runs"][pname] = d
 
             imm_s = f"{100.0 * m.immediate_pre_eof_prevention_rate:6.1f}%" if m.attack_episodes > 0 else "   N/A "
@@ -210,12 +243,15 @@ def main() -> None:
                 ("Marco2_MLP_Shared_k2", "m2", fm["mlp_shared"], 2),
             ]:
                 caches = IpsCachesC11(allow_sets=128, block_prefix_sets=64, block_full_sets=64, c1_quar_sets=64, stage2_q_max=64)
+                lat_sampler = EmpiricalLatencySampler(fm["lat_vec"])
                 if kind == "m1":
                     pol = Marco1IntegratedPolicy(
                         fm["art_l1"],
                         stage2_eval=fm["s2_static"].eval_one,
                         caches=caches,
                         cfg=ThreeCacheConfig(tau_block_cache_s2=-0.01),
+                        enable_shadow_allow_admission=True,
+                        exec_d4_sampler=lat_sampler,
                     )
                 else:
                     pol = Marco2IntegratedPolicy(
@@ -224,6 +260,8 @@ def main() -> None:
                         l2_eng=l2_obj,
                         caches=caches,
                         cfg=Marco2Config(k_confirm_block=k_conf, id_traj_guard_ttl_ns=30_000_000, enable_id_traj_guard=True),
+                        enable_shadow_allow_admission=True,
+                        exec_d4_sampler=lat_sampler,
                     )
                 pol.warmup_from_trace(w_ids, w_ts, w_pay)
                 sim_cfg = SimConfigV2(

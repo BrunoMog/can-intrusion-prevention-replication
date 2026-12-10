@@ -33,11 +33,21 @@ from level1_temporal import (
     L1_ZONE_HARD,
     L1_ZONE_SAFE,
     L1_ZONE_SOFT,
+    SRC_L0_STATIC,
+    SRC_NONE,
+    SRC_R_DT,
+    SRC_R_L1,
+    SRC_SHADOW_ADMIT,
+    SRC_SUFFIX_DIV,
+    SRC_UNSEEN_ID,
     Level1PhaseAResultC,
     Level1TemporalC,
     Marco1CalibratedArtifacts,
     fit_and_calibrate_level0_level1,
 )
+
+SRC_R_L2 = 1 << 6
+SRC_DOMAIN_EXCL = 1 << 7
 from level2_predictor import (
     L2_VAR_AR_F32,
     L2_ZONE_SAFE,
@@ -306,7 +316,7 @@ class Stage2TemporalHybrid:
             for k in range(8):
                 v = payload_8[k]
                 if v < lo[k] or v > hi[k]:
-                    return 1, -0.50, "S2_DOMAIN_VIOL"
+                    return 1, -0.50, ("S2_DOMAIN_VIOL_PREFIX" if k < 5 else "S2_DOMAIN_VIOL_SUFFIX")
 
         qm = self.per_id_q.get(can_id)
         if qm is not None:
@@ -470,6 +480,8 @@ class Marco2IntegratedPolicy:
         caches: Optional[IpsCachesC11] = None,
         cfg: Optional[Marco2Config] = None,
         override_s2_fn: Optional[Callable[[int, bytes, int, int], Tuple[int, float, str]]] = None,
+        enable_shadow_allow_admission: bool = True,
+        exec_d4_sampler: Optional[Callable[[], int]] = None,
     ) -> None:
         self.art = l1_artifacts
         self.q0 = l1_artifacts.qmodel_l0
@@ -480,6 +492,8 @@ class Marco2IntegratedPolicy:
         self.cfg = cfg or Marco2Config()
         self.ccfg = self.cfg.cache_cfg
         self.caches = caches or IpsCachesC11(stage2_q_max=self.ccfg.stage2_q_max)
+        self.enable_shadow_allow_admission = bool(enable_shadow_allow_admission)
+        self.exec_d4_sampler = exec_d4_sampler
 
         self._buf5 = np.empty(5, dtype=np.uint8)
         self._buf5_ptr = self._buf5.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
@@ -489,37 +503,42 @@ class Marco2IntegratedPolicy:
         self._ra: Optional[Level1PhaseAResultC] = None
         self._cur_allow_hit = False
         self._cur_expected_suffix = 0
-        self._cur_prefix_flagged_s1 = False
+        self._cur_src_mask = SRC_NONE
         self._cur_in_quarantine = False
         self._cur_suffix_diverged = False
-        self._cur_cadence_suspect = False
-        self._cur_l2_flagged = False
         self._cur_g_eff = 1
 
-        # Stage-2 async heap
-        self._s2_heap: List[Tuple[int, int, int, bytes, bool, bool, bool, bool, int, float, str]] = []
+        # Stage-2 async heap: (done_t, seq, cid, p8, src_mask, is_anom, s2_score, reason)
+        self._s2_heap: List[Tuple[int, int, int, bytes, int, int, float, str]] = []
         self._s2_pending_keys: Set[Tuple[int, bytes]] = set()
+        self._s2_pending_prefix_cnt: Dict[Tuple[int, bytes], int] = {}
 
         # Hysteresis confirmation trackers (Thread 2 owned)
-        # prefix_confirm[(cid, p5)] = (count, last_ts_ns)
         self._prefix_confirm: Dict[Tuple[int, bytes], Tuple[int, int]] = {}
         self._full_confirm: Dict[Tuple[int, bytes], Tuple[int, int]] = {}
-        # Per-ID consecutive temporal S2 confirmations -> activates short 25 ms trajectory guard!
         self._id_traj_confirm: Dict[int, Tuple[int, int]] = {}
         self._id_traj_guard_until_ns: Dict[int, int] = {}
 
         # Telemetry
         self.stage2_dispatches = 0
+        self.stage2_shadow_dispatches = 0
         self.stage2_queue_drops = 0
         self.late_s2_state_skips = 0
         self.allow_hits = 0
         self.block_prefix_hits = 0
         self.block_full_hits = 0
+        self.quarantine_hits = 0
+        self.contended_fail_closed = 0
         self.id_traj_guard_blocks = 0
         self.l2_soft_triggers = 0
         self.l1_dt_hard_blocks = 0
         self.l0_hard_blocks = 0
         self.hysteresis_suppressed_promotions = 0
+
+    def _sample_d4_ns(self) -> int:
+        if self.exec_d4_sampler is not None:
+            return int(self.exec_d4_sampler())
+        return int(self.ccfg.sim_exec_d4_ns)
 
     def warmup_from_trace(self, ids: np.ndarray, ts: np.ndarray, payloads: np.ndarray) -> None:
         if self.l2 is not None:
@@ -560,43 +579,60 @@ class Marco2IntegratedPolicy:
 
     def advance_time(self, sim_t_ns: int) -> None:
         while self._s2_heap and self._s2_heap[0][0] <= sim_t_ns:
-            (
-                done_t, seq, cid, p8, p_flagged, from_sdiv, from_cad, from_l2,
-                is_anom, s2_score, reason
-            ) = heapq.heappop(self._s2_heap)
+            done_t, seq, cid, p8, src_mask, is_anom, s2_score, reason = heapq.heappop(self._s2_heap)
             self._s2_pending_keys.discard((cid, p8))
             p5 = p8[:5]
 
-            self.caches.t2_clear_quarantine(cid, p5)
-            self.caches.t1_quarantine_clear_key(cid, p5)
+            # Clear quarantine ONLY when ALL pending Stage-2 jobs for `(cid, p5)` have finished!
+            pk = (cid, p5)
+            rem_p = self._s2_pending_prefix_cnt.get(pk, 1) - 1
+            if rem_p <= 0:
+                self._s2_pending_prefix_cnt.pop(pk, None)
+                self.caches.t2_clear_quarantine(cid, p5)
+                self.caches.t1_quarantine_clear_key(cid, p5)
+            else:
+                self._s2_pending_prefix_cnt[pk] = rem_p
+
+            from_cad = bool(src_mask & SRC_R_DT)
+            from_shadow = bool(src_mask & SRC_SHADOW_ADMIT)
 
             if is_anom == 0:
-                # Benign confirmed -> reset trajectory confirmation counter & guard for this ID
                 self._id_traj_confirm.pop(cid, None)
                 self._id_traj_guard_until_ns.pop(cid, None)
                 if not from_cad:
                     self.caches.t2_insert_allow(cid, p8, done_t + self.ccfg.allow_ttl_ns, seq, 64, done_t)
-                if reason == "S2_REANCHOR_ALLOW" and self.l2 is not None:
-                    # Flush stale 4-frame C history ring cleanly so AR(4) doesn't extrapolate across the gap
-                    sl = self.l1.id_to_slot.get(cid, -1)
-                    if sl >= 0:
-                        for k_fill in range(4):
-                            self._seq_offset += 1
-                            self.l2.t2_commit_and_precompute(
-                                self.caches, sl, seq + self._seq_offset, done_t, p8
-                            )
-                    self.stage2.commit_live_benign(cid, done_t, p8)
-                else:
-                    self._commit_benign_state(cid, seq, done_t, p8)
+                if not from_shadow:
+                    if reason == "S2_REANCHOR_ALLOW" and self.l2 is not None:
+                        sl = self.l1.id_to_slot.get(cid, -1)
+                        if sl >= 0:
+                            for _ in range(4):
+                                self._seq_offset += 1
+                                self.l2.t2_commit_and_precompute(
+                                    self.caches, sl, seq + self._seq_offset, done_t, p8
+                                )
+                        self.stage2.commit_live_benign(cid, done_t, p8)
+                    else:
+                        self._commit_benign_state(cid, seq, done_t, p8)
             else:
-                if s2_score <= self.ccfg.tau_block_cache_s2:
-                    # Update per-ID trajectory guard counter ONLY on high-confidence confirmed S2_AR8_TRAJ
+                # Shadow-admission jobs require high-confidence anomaly (e.g. S2_DOMAIN_VIOL = -0.50)
+                # to admit into Cache2_BLOCK_FULL, preventing marginal iForest_8B FPs from blocking!
+                s2_thr = -0.25 if from_shadow else self.ccfg.tau_block_cache_s2
+                if s2_score <= s2_thr:
                     if self.cfg.enable_id_traj_guard and reason == "S2_AR8_TRAJ" and s2_score <= -0.20:
                         id_cnt = self._bump_confirm(self._id_traj_confirm, cid, done_t)
                         if id_cnt >= self.cfg.k_confirm_block:
                             self._id_traj_guard_until_ns[cid] = done_t + self.cfg.id_traj_guard_ttl_ns
 
-                    if p_flagged and not from_sdiv:
+                    # Strict suspect-origin contract: NEVER promote pure cadence (R_dt), pure trajectory
+                    # (R_L2 / S2_AR8_TRAJ), suffix divergence, or shadow-admit anomalies into BLOCK_PREFIX!
+                    prefix_evidence = bool(
+                        src_mask & (SRC_L0_STATIC | SRC_UNSEEN_ID | SRC_DOMAIN_EXCL | SRC_R_L1)
+                    ) or reason in ("S2_UNSEEN_ID", "S2_DOMAIN_VIOL_PREFIX")
+                    forbid_prefix = bool(
+                        src_mask & (SRC_R_DT | SRC_R_L2 | SRC_SUFFIX_DIV | SRC_SHADOW_ADMIT)
+                    ) or reason in ("S2_AR8_TRAJ", "S2_DOMAIN_VIOL_SUFFIX")
+
+                    if prefix_evidence and not forbid_prefix:
                         cnt = self._bump_confirm(self._prefix_confirm, (cid, p5), done_t)
                         if cnt >= self.cfg.k_confirm_block:
                             self.caches.t2_insert_block_prefix(
@@ -622,10 +658,7 @@ class Marco2IntegratedPolicy:
         seq: int,
         cid: int,
         p8: bytes,
-        p_flagged: bool,
-        from_sdiv: bool,
-        from_cad: bool,
-        from_l2: bool,
+        src_mask: int,
         g_eff: int,
     ) -> bool:
         key_full = (cid, p8)
@@ -639,7 +672,11 @@ class Marco2IntegratedPolicy:
         else:
             is_anom, s2_score, reason = self.stage2.eval_one(cid, p8, ts_ns=ts_ns, g_eff=g_eff)
         self._s2_pending_keys.add(key_full)
+        pk = (cid, p8[:5])
+        self._s2_pending_prefix_cnt[pk] = self._s2_pending_prefix_cnt.get(pk, 0) + 1
         self.stage2_dispatches += 1
+        if src_mask & SRC_SHADOW_ADMIT:
+            self.stage2_shadow_dispatches += 1
         heapq.heappush(
             self._s2_heap,
             (
@@ -647,10 +684,7 @@ class Marco2IntegratedPolicy:
                 seq,
                 cid,
                 p8,
-                p_flagged,
-                from_sdiv,
-                from_cad,
-                from_l2,
+                int(src_mask),
                 int(is_anom),
                 float(s2_score),
                 reason,
@@ -668,11 +702,9 @@ class Marco2IntegratedPolicy:
     def on_phase_b1(self, info: PhaseB1Info) -> PhaseOutcome:
         self._cur_allow_hit = False
         self._cur_expected_suffix = 0
-        self._cur_prefix_flagged_s1 = False
+        self._cur_src_mask = SRC_NONE
         self._cur_in_quarantine = False
         self._cur_suffix_diverged = False
-        self._cur_cadence_suspect = False
-        self._cur_l2_flagged = False
 
         cid = info.can_id
         p5 = info.prefix_5
@@ -680,30 +712,35 @@ class Marco2IntegratedPolicy:
         ra = self._ra or self.l1.eval_phase_a(self.caches, cid, now)
         self._cur_g_eff = int(ra.g_eff)
 
-        # 1. Negative prefix cache
-        if self.caches.lookup_block_prefix(cid, p5, now).hit:
+        # 1. Negative prefix cache (Fail-Closed on hit OR Seqlock read contention!)
+        r_bp = self.caches.lookup_block_prefix(cid, p5, now)
+        if r_bp.hit:
             self.block_prefix_hits += 1
             return PhaseOutcome(Decision.BLOCK_D4, exec_ns=200, reason="CACHE2_BLOCK_PREFIX")
+        if r_bp.contended:
+            self.contended_fail_closed += 1
+            return PhaseOutcome(Decision.BLOCK_D4, exec_ns=200, reason="CACHE2_BLOCK_PREFIX_CONTENDED_FC")
 
         # 2. Cadence Guard R_dt BEFORE Cache2_ALLOW
         if ra.cadence_zone == L1_ZONE_HARD:
             self.l1_dt_hard_blocks += 1
-            self._cur_prefix_flagged_s1 = True
+            self._cur_src_mask |= SRC_R_DT
             return PhaseOutcome(Decision.BLOCK_D4, exec_ns=self.cfg.sim_exec_l1_ns, reason="L1_DT_HARD")
 
         if ra.cadence_zone == L1_ZONE_SOFT:
-            self._cur_cadence_suspect = True
-            self._cur_prefix_flagged_s1 = True
+            self._cur_src_mask |= SRC_R_DT
             if self._stage2_queue_full():
                 self.stage2_queue_drops += 1
                 return PhaseOutcome(Decision.BLOCK_D4, exec_ns=self.cfg.sim_exec_l1_ns, reason="L1_DT_QFULL")
             return PhaseOutcome(Decision.SOFT_SUSPECT, exec_ns=self.cfg.sim_exec_l1_ns, reason="L1_DT_SOFT")
 
-        # 3. Quarantine check (PENDING_SUFFIX_AUDIT)
+        # 3. Quarantine check (PENDING_SUFFIX_AUDIT; Fail-Closed/inspect on contention!)
         in_local_q = self.caches.t1_quarantine_check(cid, p5, now)
         r_c1 = self.caches.lookup_quarantine(cid, p5, now)
-        if in_local_q or (r_c1.hit and r_c1.state_code == IPS_C1_PENDING_SUFFIX):
+        if in_local_q or r_c1.contended or (r_c1.hit and r_c1.state_code == IPS_C1_PENDING_SUFFIX):
+            self.quarantine_hits += 1
             self._cur_in_quarantine = True
+            self._cur_src_mask |= SRC_SUFFIX_DIV
             if self.ccfg.strict_quarantine_block or self._stage2_queue_full():
                 if self._stage2_queue_full():
                     self.stage2_queue_drops += 1
@@ -720,13 +757,14 @@ class Marco2IntegratedPolicy:
                 used_l2 = True
                 if rb2.l2_zone >= L2_ZONE_SOFT:
                     z_temp = L1_ZONE_SOFT
-                    self._cur_l2_flagged = True
+                    self._cur_src_mask |= SRC_R_L2
                     self.l2_soft_triggers += 1
 
         if not used_l2:
             rb1 = self.l1.eval_phase_b1(self.caches, ra.slot, ra.g_eff, p5)
             if rb1.warmed_up and rb1.l1_zone >= L1_ZONE_SOFT:
                 z_temp = L1_ZONE_SOFT
+                self._cur_src_mask |= SRC_R_L1
         elif z_temp == L1_ZONE_SAFE:
             am, _ = self.l2.id_masks.get(ra.slot, (0xFF, 0x00))
             if (am & 0x1F) != 0x1F:
@@ -738,6 +776,7 @@ class Marco2IntegratedPolicy:
                             v = p5[kb]
                             if v < lo_b[kb] or v > hi_b[kb]:
                                 z_temp = L1_ZONE_SOFT
+                                self._cur_src_mask |= SRC_DOMAIN_EXCL
                                 break
 
         # Short-TTL Stage-2-confirmed per-ID trajectory guard (blocks variable-prefix in-range ramps!)
@@ -745,7 +784,6 @@ class Marco2IntegratedPolicy:
             guard_until = self._id_traj_guard_until_ns.get(cid, -1)
             if now <= guard_until:
                 self.id_traj_guard_blocks += 1
-                self._cur_prefix_flagged_s1 = True
                 return PhaseOutcome(
                     Decision.BLOCK_D4,
                     exec_ns=self.cfg.sim_exec_l1_ns + self.cfg.sim_exec_l2_b1_ns,
@@ -767,22 +805,25 @@ class Marco2IntegratedPolicy:
         d_q8 = int(self.q0._lib.quant_iforest_depth_sum_q8_one(self.q0._handle, self._buf5_ptr))
         if d_q8 < self.art.tau_l0_hard_q8:
             z0 = L1_ZONE_HARD
+            self._cur_src_mask |= SRC_L0_STATIC
         elif d_q8 < self.art.tau_l0_safe_q8:
             z0 = L1_ZONE_SOFT
+            self._cur_src_mask |= SRC_L0_STATIC
         else:
             z0 = L1_ZONE_SAFE
 
         z_unseen = int(ra.id_action_zone)
-        exec_ns = self.ccfg.sim_exec_d4_ns + self.cfg.sim_exec_l1_ns + (self.cfg.sim_exec_l2_b1_ns if used_l2 else 0)
+        if z_unseen >= L1_ZONE_SOFT:
+            self._cur_src_mask |= SRC_UNSEEN_ID
+
+        exec_ns = self._sample_d4_ns() + self.cfg.sim_exec_l1_ns + (self.cfg.sim_exec_l2_b1_ns if used_l2 else 0)
         z_max = max(z0, z_temp, z_unseen)
 
         if z_max == L1_ZONE_HARD:
-            self._cur_prefix_flagged_s1 = True
             self.l0_hard_blocks += 1
             return PhaseOutcome(Decision.BLOCK_D4, exec_ns=exec_ns, reason="L0_HARD")
 
         if z_max == L1_ZONE_SOFT:
-            self._cur_prefix_flagged_s1 = True
             if self._stage2_queue_full():
                 self.stage2_queue_drops += 1
                 return PhaseOutcome(Decision.BLOCK_D4, exec_ns=exec_ns, reason="S2_QFULL_FAIL_CLOSED", stage2_queue_drop=True)
@@ -796,14 +837,19 @@ class Marco2IntegratedPolicy:
         now = info.ts_ns
         seq = info.frame_seq + self._seq_offset
 
-        if self.caches.lookup_block_full(cid, p8, now).hit:
+        r_bf = self.caches.lookup_block_full(cid, p8, now)
+        if r_bf.hit:
             self.block_full_hits += 1
             return PhaseOutcome(Decision.BLOCK_D7, exec_ns=self.ccfg.sim_exec_d7_ns, reason="CACHE2_BLOCK_FULL_75B")
+        if r_bf.contended:
+            self.contended_fail_closed += 1
+            return PhaseOutcome(Decision.BLOCK_D7, exec_ns=self.ccfg.sim_exec_d7_ns, reason="CACHE2_BLOCK_FULL_CONTENDED_FC")
 
         if self._cur_allow_hit:
             rx_suf = (p8[5] << 16) | (p8[6] << 8) | p8[7]
             if rx_suf != self._cur_expected_suffix:
                 self._cur_suffix_diverged = True
+                self._cur_src_mask |= SRC_SUFFIX_DIV
                 self.caches.t1_quarantine_add(cid, p8[:5], now + self.ccfg.quarantine_ttl_ns)
                 self.caches.t2_revoke_allow(cid, p8[:5])
                 self.caches.t2_set_quarantine(
@@ -847,15 +893,28 @@ class Marco2IntegratedPolicy:
                 seq=seq,
                 cid=cid,
                 p8=p8,
-                p_flagged=self._cur_prefix_flagged_s1,
-                from_sdiv=(self._cur_suffix_diverged or self._cur_in_quarantine),
-                from_cad=self._cur_cadence_suspect,
-                from_l2=self._cur_l2_flagged,
+                src_mask=self._cur_src_mask,
                 g_eff=self._cur_g_eff,
             )
             return
 
         self._commit_benign_state(cid, seq, now, p8)
+
+        # Best-effort Stage-2-validated shadow admission into Cache2_ALLOW for clean misses
+        if (
+            self.enable_shadow_allow_admission
+            and not self._cur_allow_hit
+            and info.b1_decision == Decision.ALLOW
+            and len(self._s2_heap) < (self.ccfg.stage2_q_max // 2)
+        ):
+            self._enqueue_stage2(
+                ts_ns=now,
+                seq=seq,
+                cid=cid,
+                p8=p8,
+                src_mask=SRC_SHADOW_ADMIT,
+                g_eff=self._cur_g_eff,
+            )
 
     def on_wire_abort(self, frame_seq: int, ts_ns: int, can_id: int, aborted_at: str) -> None:
         pass
@@ -863,11 +922,14 @@ class Marco2IntegratedPolicy:
     def get_policy_counters(self) -> Dict[str, int]:
         return {
             "stage2_dispatches": self.stage2_dispatches,
+            "stage2_shadow_dispatches": self.stage2_shadow_dispatches,
             "stage2_queue_drops": self.stage2_queue_drops,
             "late_s2_state_skips": self.late_s2_state_skips,
             "allow_hits": self.allow_hits,
             "block_prefix_hits": self.block_prefix_hits,
             "block_full_hits": self.block_full_hits,
+            "quarantine_hits": self.quarantine_hits,
+            "contended_fail_closed": self.contended_fail_closed,
             "id_traj_guard_blocks": self.id_traj_guard_blocks,
             "l2_soft_triggers": self.l2_soft_triggers,
             "l1_dt_hard_blocks": self.l1_dt_hard_blocks,
