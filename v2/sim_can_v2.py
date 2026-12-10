@@ -98,6 +98,7 @@ class SimConfigV2:
     bus_off_recovery_ns: int = 50_000_000  # 50 ms ECU recovery cooldown (configurable to 2.8 ms)
     max_retransmits_per_frame: int = 64    # Guard against infinite retransmit loops if TEC disabled
     ecu_map: Optional[Dict[int, int]] = None  # None => per-CAN-ID proxy; dict => multi-ID ECU
+    separate_attacker_ecu: bool = False    # True => external rogue ECU (-1) has its own TEC/Bus-Off
 
     @property
     def code_budget_d4_ns(self) -> int:
@@ -188,6 +189,8 @@ class SimulationMetricsV2:
     error_warning_events: int
     error_passive_events: int
     bus_off_events: int
+    attacker_bus_off_events: int
+    benign_ecu_bus_off_events: int
     retransmissions_scheduled: int
 
     # Physical wire & operational counters
@@ -245,6 +248,8 @@ def run_can_simulation_v2(
     error_warning_events = 0
     error_passive_events = 0
     bus_off_events = 0
+    attacker_bus_off_events = 0
+    benign_ecu_bus_off_events = 0
     retransmissions_scheduled = 0
 
     d4_aborts_no_s2_bytes = 0
@@ -255,7 +260,9 @@ def run_can_simulation_v2(
     frame_seq = 0
     trace_idx = 0
 
-    def _get_ecu_id(cid: int) -> int:
+    def _get_ecu_id(cid: int, is_attack: int) -> int:
+        if cfg.separate_attacker_ecu and is_attack == 1:
+            return -1  # Dedicated external rogue transceiver ECU
         if cfg.ecu_map is None:
             return cid
         return cfg.ecu_map.get(cid, cid)
@@ -274,7 +281,7 @@ def run_can_simulation_v2(
         nonlocal bus_off_events, retransmissions_scheduled, d4_aborts_no_s2_bytes
         nonlocal deadline_misses_d4, deadline_misses_d7, suffix_divergences
 
-        ecu_id = _get_ecu_id(cid)
+        ecu_id = _get_ecu_id(cid, is_attack)
         st = ecu_states[ecu_id]
 
         # Stale retransmission flushed by Bus-Off
@@ -381,7 +388,8 @@ def run_can_simulation_v2(
         retry_num: int,
     ) -> None:
         nonlocal heap_tie, tec_max, error_warning_events, error_passive_events
-        nonlocal bus_off_events, retransmissions_scheduled
+        nonlocal bus_off_events, attacker_bus_off_events, benign_ecu_bus_off_events
+        nonlocal retransmissions_scheduled
 
         st.tec += 8
         if st.tec > tec_max:
@@ -397,6 +405,10 @@ def run_can_simulation_v2(
             st.bus_off_until_ns = sim_t_ns + cfg.bus_off_recovery_ns
             st.generation += 1  # Flush pending TX of this ECU
             bus_off_events += 1
+            if is_attack == 1:
+                attacker_bus_off_events += 1
+            else:
+                benign_ecu_bus_off_events += 1
             return
 
         if retry_num < cfg.max_retransmits_per_frame:
@@ -550,6 +562,8 @@ def run_can_simulation_v2(
         error_warning_events=error_warning_events,
         error_passive_events=error_passive_events,
         bus_off_events=bus_off_events,
+        attacker_bus_off_events=attacker_bus_off_events,
+        benign_ecu_bus_off_events=benign_ecu_bus_off_events,
         retransmissions_scheduled=retransmissions_scheduled,
         d4_aborts_no_s2_bytes=d4_aborts_no_s2_bytes,
         deadline_misses_d4=deadline_misses_d4,

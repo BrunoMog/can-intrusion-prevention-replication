@@ -452,3 +452,220 @@ def build_synthetic_ecu_grouping(
     for rank, idx in enumerate(perm):
         ecu_map[unique_ids[int(idx)]] = rank % max(1, n_ecus)
     return ecu_map
+
+
+def select_smooth_physical_target(
+    ref_trace: CanTrace,
+    min_frames: int = 1000,
+) -> Tuple[int, int]:
+    """Select (can_id, byte_idx in 0..4) with high dynamic span and smooth step-to-step evolution."""
+    best_score = -1.0
+    best_pair = (int(ref_trace.can_id[0]), 0)
+    for cid in sorted(int(x) for x in np.unique(ref_trace.can_id)):
+        m = ref_trace.can_id == cid
+        if int(np.sum(m)) < min_frames:
+            continue
+        p = ref_trace.payload[m, :5].astype(np.float64)
+        spans = p.max(axis=0) - p.min(axis=0)
+        mean_d = np.mean(np.abs(np.diff(p, axis=0)), axis=0)
+        for b in range(5):
+            if spans[b] >= 40.0 and mean_d[b] <= 15.0:
+                sc = float(spans[b] / (mean_d[b] + 1.0))
+                if sc > best_score:
+                    best_score = sc
+                    best_pair = (cid, b)
+    return best_pair
+
+
+def inject_in_range_step_attack(
+    benign_trace: CanTrace,
+    train_cal_trace: CanTrace,
+    target_can_id: Optional[int] = None,
+    target_byte: Optional[int] = None,
+    n_bursts: int = 5,
+    burst_len: int = 20,
+) -> CanTrace:
+    """In-place, in-cadence, strictly in-range step/masquerade spoofing.
+
+    Preserves exact frame timestamps (`R_dt == 0`) and injects authentic normal payloads
+    drawn from `train_cal_trace` for `target_can_id` whose `target_byte` is maximally
+    distant from the live value at burst onset (100% inside `[min_b, max_b]`!).
+    """
+    if target_can_id is None or target_byte is None:
+        auto_cid, auto_b = select_smooth_physical_target(train_cal_trace)
+        target_can_id = auto_cid if target_can_id is None else target_can_id
+        target_byte = auto_b if target_byte is None else target_byte
+
+    ref_pay = train_cal_trace.payload[train_cal_trace.can_id == target_can_id]
+    if len(ref_pay) == 0:
+        raise ValueError(f"No reference frames for target_can_id=0x{target_can_id:03X}")
+
+    ts = benign_trace.ts_ns.copy()
+    cid = benign_trace.can_id.copy()
+    pay = benign_trace.payload.copy()
+    lbl = benign_trace.label.copy()
+    grp = benign_trace.attack_group.copy()
+
+    id_pos = np.flatnonzero(cid == target_can_id)
+    if len(id_pos) < n_bursts * burst_len + 40:
+        raise ValueError(f"Not enough frames for target_can_id=0x{target_can_id:03X}")
+
+    ep_id = int(np.max(grp)) if len(grp) > 0 else 0
+    stride = len(id_pos) // (n_bursts + 1)
+    ref_col = ref_pay[:, target_byte].astype(np.int32)
+
+    for b in range(n_bursts):
+        ep_id += 1
+        start_k = (b + 1) * stride
+        live_val = int(pay[int(id_pos[start_k]), target_byte])
+        # Pick authentic historical payload from train_cal with maximally distant target_byte
+        best_ref_idx = int(np.argmax(np.abs(ref_col - live_val)))
+        spoof_payload = ref_pay[best_ref_idx].copy()
+        for j in range(burst_len):
+            idx = int(id_pos[start_k + j])
+            pay[idx] = spoof_payload
+            lbl[idx] = 1
+            grp[idx] = ep_id
+
+    return CanTrace(
+        name=f"{benign_trace.name}_inrange_step_0x{target_can_id:03X}_D{target_byte}",
+        ts_ns=ts,
+        can_id=cid,
+        payload=pay,
+        label=lbl,
+        attack_group=grp,
+    )
+
+
+def inject_in_range_gradual_ramp_attack(
+    benign_trace: CanTrace,
+    train_cal_trace: CanTrace,
+    target_can_id: Optional[int] = None,
+    target_byte: Optional[int] = None,
+    slope_per_frame: int = 6,
+    n_bursts: int = 5,
+    burst_len: int = 30,
+) -> CanTrace:
+    """In-place, in-cadence, strictly in-range gradual ramp/drift spoofing.
+
+    Preserves exact frame timestamps (`R_dt == 0`) and smoothly ramps `target_byte`
+    away from the true trajectory at `±slope_per_frame` while clamping strictly inside
+    the authentic `[min_b, max_b]` observed in `train_cal_trace`.
+    """
+    if target_can_id is None or target_byte is None:
+        auto_cid, auto_b = select_smooth_physical_target(train_cal_trace)
+        target_can_id = auto_cid if target_can_id is None else target_can_id
+        target_byte = auto_b if target_byte is None else target_byte
+
+    ref_pay = train_cal_trace.payload[train_cal_trace.can_id == target_can_id]
+    if len(ref_pay) == 0:
+        raise ValueError(f"No reference frames for target_can_id=0x{target_can_id:03X}")
+    lo_b = int(np.min(ref_pay[:, target_byte]))
+    hi_b = int(np.max(ref_pay[:, target_byte]))
+
+    ts = benign_trace.ts_ns.copy()
+    cid = benign_trace.can_id.copy()
+    pay = benign_trace.payload.copy()
+    lbl = benign_trace.label.copy()
+    grp = benign_trace.attack_group.copy()
+
+    id_pos = np.flatnonzero(cid == target_can_id)
+    if len(id_pos) < n_bursts * burst_len + 40:
+        raise ValueError(f"Not enough frames for target_can_id=0x{target_can_id:03X}")
+
+    ep_id = int(np.max(grp)) if len(grp) > 0 else 0
+    stride = len(id_pos) // (n_bursts + 1)
+
+    for b in range(n_bursts):
+        ep_id += 1
+        start_k = (b + 1) * stride
+        anchor_val = int(pay[int(id_pos[start_k]), target_byte])
+        # Ramp toward whichever end of [lo_b, hi_b] offers more headroom
+        direction = 1 if (hi_b - anchor_val) >= (anchor_val - lo_b) else -1
+        for j in range(burst_len):
+            idx = int(id_pos[start_k + j])
+            drifted = anchor_val + direction * (j + 1) * slope_per_frame
+            drifted = max(lo_b, min(hi_b, drifted))
+            pay[idx, target_byte] = np.uint8(drifted)
+            lbl[idx] = 1
+            grp[idx] = ep_id
+
+    return CanTrace(
+        name=f"{benign_trace.name}_inrange_ramp_0x{target_can_id:03X}_D{target_byte}",
+        ts_ns=ts,
+        can_id=cid,
+        payload=pay,
+        label=lbl,
+        attack_group=grp,
+    )
+
+
+def inject_in_cadence_stale_replay_attack(
+    benign_trace: CanTrace,
+    target_can_id: Optional[int] = None,
+    target_byte: Optional[int] = None,
+    n_bursts: int = 5,
+    burst_len: int = 25,
+    lookback_frames: int = 300,
+) -> CanTrace:
+    """In-place, in-cadence stale-state replay (masquerade with authentic past trajectory).
+
+    Replaces `burst_len` consecutive frames of `target_can_id` with a contiguous authentic
+    segment recorded `lookback_frames` earlier, preserving exact timestamps (`R_dt == 0`)
+    and 100% authentic payloads.
+    """
+    if target_can_id is None or target_byte is None:
+        auto_cid, auto_b = select_smooth_physical_target(benign_trace, min_frames=500)
+        target_can_id = auto_cid if target_can_id is None else target_can_id
+        target_byte = auto_b if target_byte is None else target_byte
+
+    ts = benign_trace.ts_ns.copy()
+    cid = benign_trace.can_id.copy()
+    pay = benign_trace.payload.copy()
+    lbl = benign_trace.label.copy()
+    grp = benign_trace.attack_group.copy()
+
+    id_pos = np.flatnonzero(cid == target_can_id)
+    if len(id_pos) < lookback_frames + n_bursts * burst_len + 20:
+        raise ValueError(f"Not enough frames for stale replay on 0x{target_can_id:03X}")
+
+    ep_id = int(np.max(grp)) if len(grp) > 0 else 0
+    usable = len(id_pos) - lookback_frames - burst_len
+    stride = max(burst_len + 10, usable // (n_bursts + 1))
+
+    # Keep unmodified copy of payloads so lookback always reads authentic benign history
+    orig_pay = benign_trace.payload
+
+    for b in range(n_bursts):
+        ep_id += 1
+        start_k = lookback_frames + (b + 1) * stride
+        if start_k + burst_len >= len(id_pos):
+            start_k = len(id_pos) - burst_len - 1
+        # Choose lookback offset inside [lookback_frames//2 .. lookback_frames] maximizing initial discrepancy
+        live_v = int(orig_pay[int(id_pos[start_k]), target_byte])
+        best_src = start_k - lookback_frames
+        best_diff = -1
+        for cand_off in range(lookback_frames // 2, lookback_frames + 1, 20):
+            src_k = start_k - cand_off
+            if src_k < 0:
+                continue
+            d = abs(int(orig_pay[int(id_pos[src_k]), target_byte]) - live_v)
+            if d > best_diff:
+                best_diff = d
+                best_src = src_k
+
+        for j in range(burst_len):
+            dst_idx = int(id_pos[start_k + j])
+            src_idx = int(id_pos[best_src + j])
+            pay[dst_idx] = orig_pay[src_idx]
+            lbl[dst_idx] = 1
+            grp[dst_idx] = ep_id
+
+    return CanTrace(
+        name=f"{benign_trace.name}_incadence_replay_0x{target_can_id:03X}_D{target_byte}",
+        ts_ns=ts,
+        can_id=cid,
+        payload=pay,
+        label=lbl,
+        attack_group=grp,
+    )
