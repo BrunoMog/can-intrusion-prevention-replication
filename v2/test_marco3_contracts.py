@@ -659,6 +659,27 @@ class TestMarco3Contracts(unittest.TestCase):
             self.assertEqual(m.benign_ecu_bus_off_events, 0, f"Benign Bus-Off latch-up on 0x{target_cid:03X}!")
             self.assertGreaterEqual(pol.l3_guard_self_heals, 1, f"Guard did not self-heal on 0x{target_cid:03X}")
 
+        # Orthogonal L3 confirmation guard: an unrelated static/domain anomaly on the same slow ID
+        # (`0x200`) MUST NOT shadow `S2_L3_CROSSID` confirmation or populate `Cache2_BLOCK_PREFIX`!
+        l3_orth = _build_handcrafted_l3_attn(its, tau_soft=3.0, tau_s2=4.0)
+        s2_orth = build_stage2_cross_id_hybrid(s2_base, l3_orth)
+        caches_orth = IpsCachesC11(128, 64, 64, 64, 64)
+        pol_orth = Level3CrossIdPolicy(
+            art_l1, s2_orth, None, l3_orth, caches_orth,
+            m3_cfg=Marco3Config(k_confirm_l3=2),
+            exec_l3_phase_a_sampler=lambda: 1_500,
+            exec_l3_phase_b1_sampler=lambda: 60,
+        )
+        pol_orth.warmup_from_trace(sp.cal.can_id[-150:], sp.cal.ts_ns[-150:], sp.cal.payload[-150:])
+        pol_orth.override_s2_fn = lambda cid, p8, ts_ns, g_eff: (
+            (1, -0.05, "S2_DOMAIN_VIOL_PREFIX") if cid == 0x200 else (0, 0.25, "S2_BASE_OK")
+        )
+        m_orth = run_can_simulation_v2(tr_atk, pol_orth, SimConfigV2(hw_overhead_ns=10_000, separate_attacker_ecu=True))
+        self.assertGreaterEqual(pol_orth.l3_s2_confirmations, 1, "Unrelated S2_DOMAIN_VIOL_PREFIX shadowed L3!")
+        self.assertGreaterEqual(pol_orth.l3_guard_blocks, 3, "Orthogonal L3 guard did not block slow ID!")
+        self.assertEqual(pol_orth.block_prefix_hits, 0, "SRC_R_L3 must NEVER admit into Cache2_BLOCK_PREFIX!")
+        self.assertEqual(m_orth.benign_ecu_bus_off_events, 0)
+
     def test_t11_byzantine_quorum_prevents_1v1_blame_inversion(self) -> None:
         """T11: Under 1-vs-1 tie (`valid_partners_count == 1`), L3 MUST NOT arm suspect_masked or guard;
         also verifies `TTL_L3_guard >= 100 ms` (>= 2x CAN 2.0A 50 ms Bus-Off recovery cooldown)."""

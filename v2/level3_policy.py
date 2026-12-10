@@ -352,15 +352,20 @@ class Level3CrossIdPolicy(Marco2IntegratedPolicy):
             from_shadow = bool(src_mask & SRC_SHADOW_ADMIT)
 
             # T8 BLOCKING CONTRACT: Evaluate Cross-ID confirmation strictly AT `done_t`
-            # using EXCLUSIVELY the immutable `snap` captured at `frame_seq` (zero KV access!)
-            if is_anom == 0 and (not from_shadow) and bool(src_mask & SRC_R_L3):
+            # using EXCLUSIVELY the immutable `snap` captured at `frame_seq` (zero KV access!).
+            # Runs orthogonally to `stage2.eval_one()` so an unrelated static/domain flag on
+            # another byte (e.g. `0x3F9`) never shadows a valid Cross-ID confirmation.
+            l3_confirmed = False
+            if (not from_shadow) and bool(src_mask & SRC_R_L3):
                 l3_anom, l3_sc, l3_rsn = self.stage2_xid.eval_l3_snapshot_only(
                     cid, snap, min_quorum_partners=self.m3_cfg.min_quorum_partners
                 )
-                if l3_anom == 1:
-                    is_anom = 1
-                    s2_score = l3_sc
-                    reason = l3_rsn
+                if l3_anom == 1 and l3_sc <= self.ccfg.tau_block_cache_s2:
+                    l3_confirmed = True
+                    if is_anom == 0:
+                        is_anom = 1
+                        s2_score = l3_sc
+                        reason = l3_rsn
 
             if is_anom == 0:
                 self._id_traj_confirm.pop(cid, None)
@@ -423,20 +428,20 @@ class Level3CrossIdPolicy(Marco2IntegratedPolicy):
                 else:
                     s2_thr = self.ccfg.tau_block_cache_s2
 
-                if s2_score <= s2_thr:
-                    if reason == "S2_L3_CROSSID":
-                        # STRICT CONTRACT T5: NEVER populate Cache2_BLOCK_PREFIX or Cache2_BLOCK_FULL!
-                        # Arm cadence-adaptive per-ID Cross-ID guard ONLY for Phase-B1 SRC_R_L3 suspects!
-                        if self.m3_cfg.enable_l3_guard and (not from_shadow) and bool(src_mask & SRC_R_L3):
-                            win_ns = self._confirm_window_l3_ns(cid)
-                            id_cnt = self._bump_confirm_adaptive(self._id_l3_confirm, cid, done_t, win_ns)
-                            if id_cnt >= self.m3_cfg.k_confirm_l3:
-                                self.l3_s2_confirmations += 1
-                                ttl_ns = self._guard_ttl_l3_ns(cid)
-                                self._id_l3_guard_until_ns[cid] = done_t + ttl_ns
-                                if sl >= 0 and self.m3_cfg.enable_blame_isolation:
-                                    self.l3.t2_set_suspect_mask(sl, True)
-                    elif reason == "S2_AR8_TRAJ":
+                # STRICT CONTRACT T5: L3 confirmation NEVER populates Cache2_BLOCK_PREFIX
+                # or Cache2_BLOCK_FULL — it arms ONLY the cadence-adaptive per-ID guard!
+                if l3_confirmed and self.m3_cfg.enable_l3_guard:
+                    win_ns = self._confirm_window_l3_ns(cid)
+                    id_cnt = self._bump_confirm_adaptive(self._id_l3_confirm, cid, done_t, win_ns)
+                    if id_cnt >= self.m3_cfg.k_confirm_l3:
+                        self.l3_s2_confirmations += 1
+                        ttl_ns = self._guard_ttl_l3_ns(cid)
+                        self._id_l3_guard_until_ns[cid] = done_t + ttl_ns
+                        if sl >= 0 and self.m3_cfg.enable_blame_isolation:
+                            self.l3.t2_set_suspect_mask(sl, True)
+
+                if s2_score <= s2_thr and reason != "S2_L3_CROSSID":
+                    if reason == "S2_AR8_TRAJ":
                         if self.cfg.enable_id_traj_guard and (not from_shadow) and s2_score <= -0.20:
                             id_cnt = self._bump_confirm(self._id_traj_confirm, cid, done_t)
                             if id_cnt >= self.cfg.k_confirm_block:
