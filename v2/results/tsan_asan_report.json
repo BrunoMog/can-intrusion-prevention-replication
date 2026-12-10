@@ -1,28 +1,28 @@
 {
-  "generated_at_utc": "2026-12-10T16:00:20Z",
+  "generated_at_utc": "2026-12-10T17:18:52Z",
   "sanitizers": {
     "tsan": {
       "exit_code": 0,
-      "duration_s": 2.662,
+      "duration_s": 2.842,
       "stdout_lines": [
         "[PASS] test_exact_75bit_no_hash_collision_false_positive",
         "[PASS] test_uses_left_quota_and_clock_second_chance",
         "[PASS] test_generation_bound_quota_and_c11_contracts",
         "[PASS] test_triple_buffer_incremental_authoritative_state",
-        "[PASS] test_3thread_spsc_concurrency_stress: frames=200000, torn_errors=0, max_inflight=8/8, allow_hits=0, block_full_hits=249, fail_closed=80828, contended_fc=4, s2_jobs=18922, mem=71.4 KB",
+        "[PASS] test_3thread_spsc_concurrency_stress: frames=200000, torn_errors=0, max_inflight=8/8, allow_hits=0, block_full_hits=335, fail_closed=79667, ring_drops=0, contended_fc=9, s2_jobs=19992, mem=71.4 KB",
         "ALL C11 CONCURRENCY & CACHE TESTS PASSED."
       ],
       "stderr_lines": []
     },
     "asan_ubsan": {
       "exit_code": 0,
-      "duration_s": 0.294,
+      "duration_s": 0.283,
       "stdout_lines": [
         "[PASS] test_exact_75bit_no_hash_collision_false_positive",
         "[PASS] test_uses_left_quota_and_clock_second_chance",
         "[PASS] test_generation_bound_quota_and_c11_contracts",
         "[PASS] test_triple_buffer_incremental_authoritative_state",
-        "[PASS] test_3thread_spsc_concurrency_stress: frames=200000, torn_errors=0, max_inflight=8/8, allow_hits=0, block_full_hits=0, fail_closed=97906, contended_fc=0, s2_jobs=2094, mem=71.4 KB",
+        "[PASS] test_3thread_spsc_concurrency_stress: frames=200000, torn_errors=0, max_inflight=8/8, allow_hits=0, block_full_hits=0, fail_closed=98098, ring_drops=249, contended_fc=0, s2_jobs=1902, mem=71.4 KB",
         "ALL C11 CONCURRENCY & CACHE TESTS PASSED."
       ],
       "stderr_lines": []

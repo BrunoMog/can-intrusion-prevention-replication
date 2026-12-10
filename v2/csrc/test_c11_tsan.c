@@ -31,6 +31,7 @@ typedef struct {
     uint64_t         t1_allow_hits;
     uint64_t         t1_block_full_hits;
     uint64_t         t1_fail_closed;
+    uint64_t         t1_ring_full_drops;
     uint64_t         t1_contended_fc;
     uint64_t         t1_torn_errors;
     uint32_t         max_observed_in_flight;
@@ -419,8 +420,16 @@ static void test_3thread_spsc_concurrency_stress(void) {
             ev.event_type = IPS_EVT_DIRECT_ALLOW;
         }
 
-        while (!ips_spsc_push(&st->ring_t1_to_t2, &ev)) {
-            /* Backpressure spin in synthetic stress test */
+        /* Strictly O(1) non-blocking Thread-1 push (ZERO spin-wait in RT path!):
+         * - DIRECT_ALLOW: drop async telemetry update on ring full (never stalls T1)
+         * - SOFT_SUSPECT / SUFFIX_DIVERGENCE: release reserved S2 slot & Fail-Closed! */
+        if (!ips_spsc_push(&st->ring_t1_to_t2, &ev)) {
+            if (ev.event_type == IPS_EVT_DIRECT_ALLOW) {
+                ctx.t1_ring_full_drops++;
+            } else {
+                ips_c11_release_stage2_slot(st);
+                ctx.t1_fail_closed++;
+            }
         }
     }
 
@@ -435,7 +444,7 @@ static void test_3thread_spsc_concurrency_stress(void) {
     printf(
         "[PASS] test_3thread_spsc_concurrency_stress: frames=%d, torn_errors=%lu, "
         "max_inflight=%u/%u, allow_hits=%lu, block_full_hits=%lu, fail_closed=%lu, "
-        "contended_fc=%lu, s2_jobs=%lu, mem=%.1f KB\n",
+        "ring_drops=%lu, contended_fc=%lu, s2_jobs=%lu, mem=%.1f KB\n",
         STRESS_FRAMES,
         (unsigned long)ctx.t1_torn_errors,
         ctx.max_observed_in_flight,
@@ -443,6 +452,7 @@ static void test_3thread_spsc_concurrency_stress(void) {
         (unsigned long)ctx.t1_allow_hits,
         (unsigned long)ctx.t1_block_full_hits,
         (unsigned long)ctx.t1_fail_closed,
+        (unsigned long)ctx.t1_ring_full_drops,
         (unsigned long)ctx.t1_contended_fc,
         (unsigned long)ctx.t3_jobs,
         (double)ips_c11_memory_bytes(st) / 1024.0

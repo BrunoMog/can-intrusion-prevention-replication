@@ -307,6 +307,57 @@ class TestAuditContracts(unittest.TestCase):
         self.assertTrue(np.array_equal(suf_live.payload[s_idx, :5], base.payload[s_idx, :5]))
         self.assertFalse(np.array_equal(suf_live.payload[s_idx, 5:8], base.payload[s_idx, 5:8]))
 
+    def test_8_late_stage2_approval_never_rolls_back_ar8_and_d7_sampler_active(self) -> None:
+        """Out-of-order late S2 approval (seq=110 after seq=120) MUST NOT roll back AR8 history; D7 sampler active."""
+        sp = _synthetic_split()
+        art = fit_and_calibrate_level0_level1(sp, id_mode=L1_MODE_OPEN_PNP, n_estimators=40, max_samples=128)
+        s2 = Stage2TemporalHybrid(sp, art.l1_engine.id_to_slot)
+        caches = IpsCachesC11(allow_sets=8, block_prefix_sets=4, block_full_sets=4, c1_quar_sets=4)
+
+        d7_calls = {"n": 0}
+
+        def _d7_sampler() -> int:
+            d7_calls["n"] += 1
+            return 777
+
+        pol2 = Marco2IntegratedPolicy(
+            art,
+            stage2=s2,
+            l2_eng=None,
+            caches=caches,
+            cfg=Marco2Config(k_confirm_block=2),
+            override_s2_fn=lambda cid, p8, ts, g: (0, +0.25, "S2_ALLOW"),
+            enable_shadow_allow_admission=True,
+            exec_d7_sampler=_d7_sampler,
+        )
+        sl = art.l1_engine.id_to_slot[0x100]
+        p_new = bytes([0x10, 0x20, 0x30, 0x00, 0x00, 0x99, 0x88, 0x77])
+        p_old = bytes([0x10, 0x20, 0x30, 0x00, 0x00, 0x11, 0x22, 0x33])
+
+        # 1. Newer frame seq=120 commits first
+        pol2._commit_benign_state(0x100, 120, 120_000_000, p_new)
+        self.assertEqual(s2._live_last_ts[sl], 120_000_000)
+        self.assertEqual(s2._live_last_seq[sl], 120)
+        self.assertEqual(s2._live_hist[sl][0].tobytes(), p_new)
+
+        # 2. Older frame seq=110 arrives late and is approved -> MUST be skipped in BOTH C11 AND AR8!
+        pol2._commit_benign_state(0x100, 110, 110_000_000, p_old)
+        self.assertEqual(pol2.late_s2_state_skips, 1)
+        self.assertEqual(s2._live_last_ts[sl], 120_000_000, "AR8 _live_last_ts rolled backwards!")
+        self.assertEqual(s2._live_last_seq[sl], 120, "AR8 _live_last_seq rolled backwards!")
+        self.assertEqual(s2._live_hist[sl][0].tobytes(), p_new, "AR8 _live_hist rolled backwards!")
+
+        # Direct Stage2TemporalHybrid defense-in-depth guard also rejects seq <= last_seq
+        self.assertFalse(s2.commit_live_benign(0x100, 115_000_000, p_old, seq=115))
+        self.assertEqual(s2._live_hist[sl][0].tobytes(), p_new)
+
+        # 3. Verify Phase B2 consumes real D7 sampler (not hardcoded constant!)
+        out_b2 = pol2.on_phase_b2(
+            PhaseB2Info(frame_seq=121, ts_ns=130_000_000, can_id=0x100, payload_8=p_new, b1_decision=Decision.ALLOW)
+        )
+        self.assertEqual(out_b2.exec_ns, 777)
+        self.assertGreaterEqual(d7_calls["n"], 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

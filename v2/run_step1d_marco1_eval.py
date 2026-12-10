@@ -189,24 +189,34 @@ def _measure_rt_c_latency_profiles(
     cal_ts: np.ndarray,
     cal_payload: np.ndarray,
 ) -> Tuple[Dict[str, np.ndarray], Dict[str, Dict[str, float]]]:
-    """Measure real C CLOCK_MONOTONIC_RAW latency profiles for L0, L1, and C11 Caches."""
+    """Measure real C CLOCK_MONOTONIC_RAW latency profiles for L0, L1, and C11 Caches (D4 + D7 BLOCK_FULL)."""
     n_bench = min(10_000, len(cal_payload))
     l0_ns, _ = qmodel.bench_ns(cal_payload[:n_bench, :5], warmup=2000)
 
     tmp_c = IpsCachesC11(allow_sets=128, block_prefix_sets=64, block_full_sets=64, c1_quar_sets=64, stage2_q_max=64)
     for i in range(min(500, n_bench)):
         cid = int(cal_ids[i])
+        p8 = cal_payload[i].tobytes()
         sl = l1_eng.id_to_slot.get(cid, -1)
         if sl >= 0:
-            tmp_c.t2_commit_temporal(sl, i + 1, int(cal_ts[i]), cal_payload[i].tobytes())
-        tmp_c.t2_insert_allow(cid, cal_payload[i].tobytes(), 10**18, i + 1, 64, 0)
+            tmp_c.t2_commit_temporal(sl, i + 1, int(cal_ts[i]), p8)
+        tmp_c.t2_insert_allow(cid, p8, 10**18, i + 1, 65000, 0)
+        if i % 4 == 0:
+            tmp_c.t2_insert_block_prefix(cid, p8[:5], 10**18, i + 1, 65000, 0)
+            tmp_c.t2_insert_block_full(cid, p8, 10**18, i + 1, 65000, 0)
 
     l1_ns = l1_eng.bench_ns(tmp_c, cal_ids[:n_bench], cal_ts[:n_bench], cal_payload[:n_bench, :5])
     c_allow_ns = tmp_c.bench_lookups_ns(cal_ids[:n_bench], cal_payload[:n_bench], table_kind=0)
     c_bp_ns = tmp_c.bench_lookups_ns(cal_ids[:n_bench], cal_payload[:n_bench], table_kind=1)
-    cache_total_ns = c_allow_ns + c_bp_ns
+    c_bf_ns = tmp_c.bench_lookups_ns(cal_ids[:n_bench], cal_payload[:n_bench], table_kind=2)
+    cache_b1_ns = c_allow_ns + c_bp_ns
 
-    vecs = {"l0": l0_ns, "l1": l1_ns, "cache": cache_total_ns}
+    vecs = {
+        "l0": l0_ns,
+        "l1": l1_ns,
+        "cache": cache_b1_ns,
+        "cache_d7_block_full": c_bf_ns,
+    }
     summaries = {k: _summarize_ns(v) for k, v in vecs.items()}
     return vecs, summaries
 
@@ -323,6 +333,7 @@ def main() -> None:
                 exec_d4_sampler=EmpiricalLatencySampler(lat_vecs["l0"]),
                 exec_l1_sampler=EmpiricalLatencySampler(lat_vecs["l1"]),
                 exec_cache_sampler=EmpiricalLatencySampler(lat_vecs["cache"]),
+                exec_d7_sampler=EmpiricalLatencySampler(lat_vecs["cache_d7_block_full"]),
             )
             pol.warmup_from_trace(w_ids, w_ts, w_pay)
 

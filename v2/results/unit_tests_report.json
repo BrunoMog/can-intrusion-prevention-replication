@@ -1,0 +1,164 @@
+{
+  "generated_at_utc": "2026-12-10T17:22:04Z",
+  "python_executable": "/home/bruno/venvs/cin0114_venv/bin/python",
+  "all_passed": true,
+  "suites": {
+    "test_level0_parity.py": {
+      "exit_code": 0,
+      "duration_s": 12.108,
+      "passed": true,
+      "stdout_lines": [
+        "=== TWO-PART VERIFICATION ON PERSISTED STAGE-1 (5F) MODELS ===",
+        "[Fuzzing    ] Part1 branch_mismatches=0/588,400 (100.000% exact) | Part2 max_err=1.088e-05, p99_err=7.669e-06, mean_err=1.859e-06 | flips=38/40000 (0.09500%), max_flipped_|margin|=0.000e+00 | |m|<0.01: 38/377 (10.080%); |m|<0.001: 38/61 (62.295%); |m|<0.0001: 38/44 (86.364%)",
+        "[Drive Gear ] Part1 branch_mismatches=0/587,400 (100.000% exact) | Part2 max_err=9.508e-06, p99_err=9.222e-06, mean_err=2.085e-06 | flips=37/40000 (0.09250%), max_flipped_|margin|=0.000e+00 | |m|<0.01: 37/540 (6.852%); |m|<0.001: 37/64 (57.812%); |m|<0.0001: 37/40 (92.500%)",
+        "[RPM Gauge  ] Part1 branch_mismatches=0/588,700 (100.000% exact) | Part2 max_err=1.272e-05, p99_err=1.215e-05, mean_err=2.350e-06 | flips=0/40000 (0.00000%), max_flipped_|margin|=0.000e+00 | |m|<0.01: 0/302 (0.000%); |m|<0.001: 0/30 (0.000%); |m|<0.0001: 0/9 (0.000%)",
+        "[Speedometer] Part1 branch_mismatches=0/1,178,000 (100.000% exact) | Part2 max_err=1.120e-05, p99_err=1.120e-05, mean_err=4.572e-06 | flips=0/40000 (0.00000%), max_flipped_|margin|=0.000e+00 | |m|<0.01: 0/824 (0.000%); |m|<0.001: 0/107 (0.000%); |m|<0.0001: 0/44 (0.000%)"
+      ],
+      "stderr_lines": [
+        "test_real_stage1_models_two_part_verification (__main__.TestLevel0QuantizedIForest.test_real_stage1_models_two_part_verification)",
+        "Run Part 1 (exact branch parity) + Part 2 (Q8.8 error & boundary flip rate) on all 4 datasets. ... ok",
+        "test_synthetic_exhaustive_256_bytes_exact_branch_parity (__main__.TestLevel0QuantizedIForest.test_synthetic_exhaustive_256_bytes_exact_branch_parity)",
+        "Exhaustively test all 256 byte values on synthetic trees, incl. exact boundary thresholds. ... ok",
+        "----------------------------------------------------------------------",
+        "Ran 2 tests in 10.268s",
+        "OK"
+      ]
+    },
+    "test_sim_v2.py": {
+      "exit_code": 0,
+      "duration_s": 4.247,
+      "passed": true,
+      "stdout_lines": [],
+      "stderr_lines": [
+        "test_multi_id_ecu_grouping_shares_tec_and_bus_off (__main__.TestCanSimulatorV2.test_multi_id_ecu_grouping_shares_tec_and_bus_off)",
+        "Two distinct CAN IDs on the same physical ECU share TEC and enter Bus-Off together. ... ok",
+        "test_physical_wire_no_d5_d7_after_d4_abort (__main__.TestCanSimulatorV2.test_physical_wire_no_d5_d7_after_d4_abort)",
+        "BLOCK_D4 must abort on the wire: Phase B2 and Phase C MUST NOT be called. ... ok",
+        "test_post_d7_block_and_deadline_enforcement (__main__.TestCanSimulatorV2.test_post_d7_block_and_deadline_enforcement)",
+        "BLOCK_D7 blocks pre-EOF if within 38 us budget, and misses deadline if exec_ns > budget. ... ok",
+        "test_real_chronological_splits_zero_leakage (__main__.TestCanSimulatorV2.test_real_chronological_splits_zero_leakage)",
+        "Verify Speedometer, OpelAstra replay, and suffix-only injector maintain strict causality. ... ok",
+        "test_shadow_verify_separates_ffe_and_subsequent_burst_prevention (__main__.TestCanSimulatorV2.test_shadow_verify_separates_ffe_and_subsequent_burst_prevention)",
+        "Mode B lets frame 1 pass (FFE=1) and blocks frames 2..5 of the burst (subseq=100%). ... ok",
+        "----------------------------------------------------------------------",
+        "Ran 5 tests in 3.996s",
+        "OK"
+      ]
+    },
+    "test_step1c_caches.py": {
+      "exit_code": 0,
+      "duration_s": 0.289,
+      "passed": true,
+      "stdout_lines": [
+        "=== C11 LOCK-FREE LOOKUP LATENCY (mem=101.4 KB, n=20000) ===",
+        "  Cache2_ALLOW (51b)            : P50= 80.0 ns | P99= 103.0 ns | P99.9=  317.1 ns",
+        "  Cache2_BLOCK_PREFIX (51b)     : P50= 78.0 ns | P99=  96.0 ns | P99.9=  268.0 ns",
+        "  Cache2_BLOCK_FULL (75b exact) : P50= 75.0 ns | P99=  97.0 ns | P99.9=  148.0 ns",
+        "  CanIdTripleBuf (SPSC read)    : P50= 28.0 ns | P99=  38.0 ns | P99.9=  133.0 ns"
+      ],
+      "stderr_lines": [
+        "test_anti_poisoning_margin_and_short_ttl_on_block_full (__main__.TestStep1cThreeCaches.test_anti_poisoning_margin_and_short_ttl_on_block_full)",
+        "Marginal S2 FP (> tau_block_cache_s2) must NOT enter BLOCK_FULL; high-conf expires after TTL. ... ok",
+        "test_c11_lookup_nanosecond_latency (__main__.TestStep1cThreeCaches.test_c11_lookup_nanosecond_latency)",
+        "Benchmark C11 Cache2_ALLOW, BLOCK_PREFIX, BLOCK_FULL(75b), and TripleBuf in nanoseconds. ... ok",
+        "test_suffix_divergence_quarantine_and_post_d7_block_full (__main__.TestStep1cThreeCaches.test_suffix_divergence_quarantine_and_post_d7_block_full)",
+        "Verify full lifecycle: ALLOW -> suffix div -> PENDING quarantine -> BLOCK_FULL D7 -> legit OK. ... ok",
+        "test_uniform_fail_closed_on_phase_b1_and_phase_b2_saturation (__main__.TestStep1cThreeCaches.test_uniform_fail_closed_on_phase_b1_and_phase_b2_saturation)",
+        "When Q_max is full, both Phase B1 SOFT_SUSPECT and Phase B2 suffix divergence Fail-Closed. ... ok",
+        "----------------------------------------------------------------------",
+        "Ran 4 tests in 0.041s",
+        "OK"
+      ]
+    },
+    "test_step1d_level1.py": {
+      "exit_code": 0,
+      "duration_s": 1.83,
+      "passed": true,
+      "stdout_lines": [
+        "=== LEVEL 1 CAUSAL C LATENCY (Phase A + Phase B1, mem=14.3 KB, n=30000) ===",
+        "  P50=120.0 ns | P95=126.0 ns | P99= 130.0 ns | P99.9=  205.0 ns"
+      ],
+      "stderr_lines": [
+        "test_cadence_guard_unilateral_and_capped_g_eff (__main__.TestLevel1TemporalEngine.test_cadence_guard_unilateral_and_capped_g_eff) ... ok",
+        "test_causal_payload_r_l1_catches_abrupt_jump (__main__.TestLevel1TemporalEngine.test_causal_payload_r_l1_catches_abrupt_jump) ... ok",
+        "test_id_bitmap_open_vs_provisioned (__main__.TestLevel1TemporalEngine.test_id_bitmap_open_vs_provisioned) ... ok",
+        "test_level1_c_nanosecond_benchmark (__main__.TestLevel1TemporalEngine.test_level1_c_nanosecond_benchmark) ... ok",
+        "----------------------------------------------------------------------",
+        "Ran 4 tests in 0.009s",
+        "OK"
+      ]
+    },
+    "test_step2a_stealthy.py": {
+      "exit_code": 0,
+      "duration_s": 0.901,
+      "passed": true,
+      "stdout_lines": [],
+      "stderr_lines": [
+        "test_separate_attacker_ecu_isolates_bus_off_from_victim_id (__main__.TestStep2aStealthyAndAttackerEcu.test_separate_attacker_ecu_isolates_bus_off_from_victim_id)",
+        "When attacker spoofs legitimate ID 0x5A0, separate_attacker_ecu keeps victim 0x5A0 alive. ... ok",
+        "test_stealthy_injectors_preserve_cadence_and_stay_strictly_in_range (__main__.TestStep2aStealthyAndAttackerEcu.test_stealthy_injectors_preserve_cadence_and_stay_strictly_in_range) ... ok",
+        "----------------------------------------------------------------------",
+        "Ran 2 tests in 0.652s",
+        "OK"
+      ]
+    },
+    "test_step2b_level2.py": {
+      "exit_code": 0,
+      "duration_s": 0.281,
+      "passed": true,
+      "stdout_lines": [],
+      "stderr_lines": [
+        "test_exact_c_vs_numpy_parity_all_5_modes (__main__.TestLevel2PredictorC.test_exact_c_vs_numpy_parity_all_5_modes) ... ok",
+        "test_phase_c_triple_buffer_handoff_and_anti_latchup (__main__.TestLevel2PredictorC.test_phase_c_triple_buffer_handoff_and_anti_latchup)",
+        "Linear ramp predictor x_t = 2*x_{t-1} - x_{t-2} predicts smoothly & flags jumps as SOFT only. ... ok",
+        "test_wrap_mask_circular_prediction_and_active_mask_skip (__main__.TestLevel2PredictorC.test_wrap_mask_circular_prediction_and_active_mask_skip)",
+        "Modulo-256 wrap_mask predicts smoothly across 255->0; active_mask skips noisy/mux bytes. ... ok",
+        "----------------------------------------------------------------------",
+        "Ran 3 tests in 0.018s",
+        "OK"
+      ]
+    },
+    "test_step2c_level2_policy.py": {
+      "exit_code": 0,
+      "duration_s": 3.735,
+      "passed": true,
+      "stdout_lines": [],
+      "stderr_lines": [
+        "test_hysteresis_k2_suppresses_isolated_s2_fp_zero_bus_off (__main__.TestStep2cLevel2Policy.test_hysteresis_k2_suppresses_isolated_s2_fp_zero_bus_off)",
+        "A single isolated Stage-2 FP with k_confirm=2 MUST NOT poison Cache2_BLOCK_PREFIX. ... ok",
+        "test_stage2_temporal_and_traj_guard_catch_in_range_ramp_and_self_heal (__main__.TestStep2cLevel2Policy.test_stage2_temporal_and_traj_guard_catch_in_range_ramp_and_self_heal)",
+        "Variable-prefix in-range ramp (R_dt==0, inside [60..140]) is blocked pre-EOF, then self-heals. ... ok",
+        "----------------------------------------------------------------------",
+        "Ran 2 tests in 1.938s",
+        "OK"
+      ]
+    },
+    "test_audit_contracts.py": {
+      "exit_code": 0,
+      "duration_s": 47.425,
+      "passed": true,
+      "stdout_lines": [],
+      "stderr_lines": [
+        "test_1_contended_reads_are_fail_closed (__main__.TestAuditContracts.test_1_contended_reads_are_fail_closed)",
+        "Seqlock read contention on BLOCK_PREFIX, BLOCK_FULL, and QUARANTINE MUST NOT fail-open. ... ok",
+        "test_2_uses_left_quota_and_atomic_queue_reservation (__main__.TestAuditContracts.test_2_uses_left_quota_and_atomic_queue_reservation)",
+        "uses_left decrements on hits and expires at 0; atomic Stage-2 slot reservation enforces Q_max. ... ok",
+        "test_3_cadence_suspect_never_admits_block_prefix_and_quarantine_waits_for_all_jobs (__main__.TestAuditContracts.test_3_cadence_suspect_never_admits_block_prefix_and_quarantine_waits_for_all_jobs)",
+        "R_dt suspect must NEVER populate Cache2_BLOCK_PREFIX; quarantine clears only when last job finishes. ... ok",
+        "test_4_level1_slot_overflow_and_rare_uncalibrated_id (__main__.TestAuditContracts.test_4_level1_slot_overflow_and_rare_uncalibrated_id)",
+        "129th ID must NOT pollute id_seen bitmap; rare ID (`calibrated=False`) must skip L1 A/B1 checks. ... ok",
+        "test_5_integrated_suffix_only_attack_prevented_without_override (__main__.TestAuditContracts.test_5_integrated_suffix_only_attack_prevented_without_override)",
+        "OpelAstra_suffix_only MUST be prevented via Shadow-Admission -> Cache2_ALLOW -> D7 Audit -> BLOCK_FULL. ... ok",
+        "test_6_shadow_admit_defers_temporal_commit_and_ar8_never_populates_block_full (__main__.TestAuditContracts.test_6_shadow_admit_defers_temporal_commit_and_ar8_never_populates_block_full)",
+        "Shadow-admit frames rejected by S2 MUST NOT contaminate temporal state; S2_AR8_TRAJ never inserts BLOCK_FULL. ... ok",
+        "test_7_generation_mismatch_quota_and_injector_faithfulness (__main__.TestAuditContracts.test_7_generation_mismatch_quota_and_injector_faithfulness)",
+        "Generation-bound uses_rem signals contended on mismatch; injectors mutate strictly intended bytes. ... ok",
+        "test_8_late_stage2_approval_never_rolls_back_ar8_and_d7_sampler_active (__main__.TestAuditContracts.test_8_late_stage2_approval_never_rolls_back_ar8_and_d7_sampler_active)",
+        "Out-of-order late S2 approval (seq=110 after seq=120) MUST NOT roll back AR8 history; D7 sampler active. ... ok",
+        "----------------------------------------------------------------------",
+        "Ran 8 tests in 45.536s",
+        "OK"
+      ]
+    }
+  }
+}

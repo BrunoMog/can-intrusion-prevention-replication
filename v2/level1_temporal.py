@@ -442,6 +442,7 @@ class Marco1IntegratedPolicy:
         exec_d4_sampler: Optional[Callable[[], int]] = None,
         exec_l1_sampler: Optional[Callable[[], int]] = None,
         exec_cache_sampler: Optional[Callable[[], int]] = None,
+        exec_d7_sampler: Optional[Callable[[], int]] = None,
     ) -> None:
         self.art = artifacts
         self.q0 = artifacts.qmodel_l0
@@ -455,6 +456,7 @@ class Marco1IntegratedPolicy:
         self.exec_d4_sampler = exec_d4_sampler
         self.exec_l1_sampler = exec_l1_sampler
         self.exec_cache_sampler = exec_cache_sampler
+        self.exec_d7_sampler = exec_d7_sampler
 
         self._buf5 = np.empty(5, dtype=np.uint8)
         self._buf5_ptr = self._buf5.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
@@ -502,6 +504,11 @@ class Marco1IntegratedPolicy:
     def _sample_cache_ns(self) -> int:
         if self.exec_cache_sampler is not None:
             return int(self.exec_cache_sampler())
+        return int(self.cfg.sim_exec_d7_ns)
+
+    def _sample_d7_ns(self) -> int:
+        if self.exec_d7_sampler is not None:
+            return int(self.exec_d7_sampler())
         return int(self.cfg.sim_exec_d7_ns)
 
     def warmup_from_trace(self, trace_tail_ids: np.ndarray, trace_tail_ts: np.ndarray, trace_tail_pay: np.ndarray) -> None:
@@ -594,7 +601,7 @@ class Marco1IntegratedPolicy:
         self._ra = ra
         if ra.id_action_zone == L1_ZONE_HARD:
             self.l1_unseen_id_blocks += 1
-            return PhaseOutcome(Decision.BLOCK_D4, exec_ns=100, reason="L1_PROVISIONED_UNSEEN_ID")
+            return PhaseOutcome(Decision.BLOCK_D4, exec_ns=self._sample_l1_ns(), reason="L1_PROVISIONED_UNSEEN_ID")
         return None
 
     def on_phase_b1(self, info: PhaseB1Info) -> PhaseOutcome:
@@ -613,23 +620,23 @@ class Marco1IntegratedPolicy:
         r_bp = self.caches.lookup_block_prefix(cid, p5, now)
         if r_bp.hit:
             self.block_prefix_hits += 1
-            return PhaseOutcome(Decision.BLOCK_D4, exec_ns=200, reason="CACHE2_BLOCK_PREFIX")
+            return PhaseOutcome(Decision.BLOCK_D4, exec_ns=self._sample_cache_ns(), reason="CACHE2_BLOCK_PREFIX")
         if r_bp.contended:
             self.contended_fail_closed += 1
-            return PhaseOutcome(Decision.BLOCK_D4, exec_ns=200, reason="CACHE2_BLOCK_PREFIX_CONTENDED_FC")
+            return PhaseOutcome(Decision.BLOCK_D4, exec_ns=self._sample_cache_ns(), reason="CACHE2_BLOCK_PREFIX_CONTENDED_FC")
 
         # 2. Cadence Guard R_dt BEFORE Cache2_ALLOW (prevents Replay/DoS bypass via Cache2_ALLOW!)
         if ra.cadence_zone == L1_ZONE_HARD:
             self.l1_dt_hard_blocks += 1
             self._cur_src_mask |= SRC_R_DT
-            return PhaseOutcome(Decision.BLOCK_D4, exec_ns=self.sim_exec_l1_ns, reason="L1_DT_HARD")
+            return PhaseOutcome(Decision.BLOCK_D4, exec_ns=self._sample_l1_ns() + self._sample_cache_ns(), reason="L1_DT_HARD")
 
         if ra.cadence_zone == L1_ZONE_SOFT:
             self._cur_src_mask |= SRC_R_DT
             if self._stage2_queue_full():
                 self.stage2_queue_drops += 1
-                return PhaseOutcome(Decision.BLOCK_D4, exec_ns=self.sim_exec_l1_ns, reason="L1_DT_QUEUE_FAIL_CLOSED")
-            return PhaseOutcome(Decision.SOFT_SUSPECT, exec_ns=self.sim_exec_l1_ns, reason="L1_DT_SOFT")
+                return PhaseOutcome(Decision.BLOCK_D4, exec_ns=self._sample_l1_ns() + self._sample_cache_ns(), reason="L1_DT_QUEUE_FAIL_CLOSED")
+            return PhaseOutcome(Decision.SOFT_SUSPECT, exec_ns=self._sample_l1_ns() + self._sample_cache_ns(), reason="L1_DT_SOFT")
 
         # 3. Quarantine check (PENDING_SUFFIX_AUDIT; Fail-Closed/inspect on contention!)
         in_local_q = self.caches.t1_quarantine_check(cid, p5, now)
@@ -638,11 +645,12 @@ class Marco1IntegratedPolicy:
             self.quarantine_hits += 1
             self._cur_in_quarantine = True
             self._cur_src_mask |= SRC_SUFFIX_DIV
+            q_exec = self._sample_l1_ns() + self._sample_cache_ns()
             if self.cfg.strict_quarantine_block or self._stage2_queue_full():
                 if self._stage2_queue_full():
                     self.stage2_queue_drops += 1
-                return PhaseOutcome(Decision.BLOCK_D4, exec_ns=250, reason="QUARANTINE_FAIL_CLOSED")
-            return PhaseOutcome(Decision.SOFT_SUSPECT, exec_ns=250, reason="QUARANTINE_OBSERVE")
+                return PhaseOutcome(Decision.BLOCK_D4, exec_ns=q_exec, reason="QUARANTINE_FAIL_CLOSED")
+            return PhaseOutcome(Decision.SOFT_SUSPECT, exec_ns=q_exec, reason="QUARANTINE_OBSERVE")
 
         # 4. Positive Cache2_ALLOW (only reached when cadence guard is SAFE; audited at D7!)
         r_al = self.caches.lookup_allow(cid, p5, now)
@@ -650,7 +658,11 @@ class Marco1IntegratedPolicy:
             self.allow_hits += 1
             self._cur_allow_hit = True
             self._cur_expected_suffix = int(r_al.suffix_u24)
-            return PhaseOutcome(Decision.ALLOW, exec_ns=200, reason="CACHE2_ALLOW_PENDING_D7_AUDIT")
+            return PhaseOutcome(
+                Decision.ALLOW,
+                exec_ns=self._sample_l1_ns() + self._sample_cache_ns(),
+                reason="CACHE2_ALLOW_PENDING_D7_AUDIT",
+            )
 
         # 5. Orthogonal Fusion: Level 0 (`QuantIsolationForest 5F`) + Level 1 (`R_L1`) + Open-Mode Unseen ID
         b = self._buf5
@@ -703,15 +715,16 @@ class Marco1IntegratedPolicy:
         p8 = info.payload_8
         now = info.ts_ns
         seq = info.frame_seq + self._seq_offset
+        d7_ns = self._sample_d7_ns()
 
         # 1. Exact 75-bit Cache2_BLOCK_FULL pre-EOF at D7 (Fail-Closed on hit OR Seqlock contention!)
         r_bf = self.caches.lookup_block_full(cid, p8, now)
         if r_bf.hit:
             self.block_full_hits += 1
-            return PhaseOutcome(Decision.BLOCK_D7, exec_ns=self.cfg.sim_exec_d7_ns, reason="CACHE2_BLOCK_FULL_75B")
+            return PhaseOutcome(Decision.BLOCK_D7, exec_ns=d7_ns, reason="CACHE2_BLOCK_FULL_75B")
         if r_bf.contended:
             self.contended_fail_closed += 1
-            return PhaseOutcome(Decision.BLOCK_D7, exec_ns=self.cfg.sim_exec_d7_ns, reason="CACHE2_BLOCK_FULL_CONTENDED_FC")
+            return PhaseOutcome(Decision.BLOCK_D7, exec_ns=d7_ns, reason="CACHE2_BLOCK_FULL_CONTENDED_FC")
 
         # 2. Mandatory Cache2_ALLOW suffix audit at D7
         if self._cur_allow_hit:
@@ -728,23 +741,23 @@ class Marco1IntegratedPolicy:
                     self.stage2_queue_drops += 1
                     return PhaseOutcome(
                         Decision.BLOCK_D7,
-                        exec_ns=self.cfg.sim_exec_d7_ns,
+                        exec_ns=d7_ns,
                         reason="SUFFIX_DIV_QUEUE_FAIL_CLOSED",
                         suffix_divergence=True,
                         stage2_queue_drop=True,
                     )
                 return PhaseOutcome(
                     Decision.SOFT_SUSPECT,
-                    exec_ns=self.cfg.sim_exec_d7_ns,
+                    exec_ns=d7_ns,
                     reason="SUFFIX_DIVERGENCE_S2",
                     suffix_divergence=True,
                 )
 
         if self._cur_in_quarantine and self._stage2_queue_full():
             self.stage2_queue_drops += 1
-            return PhaseOutcome(Decision.BLOCK_D7, exec_ns=self.cfg.sim_exec_d7_ns, reason="QUAR_D7_FAIL_CLOSED")
+            return PhaseOutcome(Decision.BLOCK_D7, exec_ns=d7_ns, reason="QUAR_D7_FAIL_CLOSED")
 
-        return PhaseOutcome(Decision.ALLOW, exec_ns=self.cfg.sim_exec_d7_ns)
+        return PhaseOutcome(Decision.ALLOW, exec_ns=d7_ns)
 
     def on_phase_c_eof(self, info: PhaseB2Info, final_decision: Decision) -> None:
         cid = info.can_id

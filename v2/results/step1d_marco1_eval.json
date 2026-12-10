@@ -13,27 +13,35 @@
     "measured_c_latency_ns": {
       "l0": {
         "n_samples": 10000,
-        "p50_ns": 3811.0,
-        "p95_ns": 6008.0999999999985,
-        "p99_ns": 7318.120000000003,
-        "p999_ns": 13954.326000000066,
-        "max_ns": 19865.0
+        "p50_ns": 3396.0,
+        "p95_ns": 4971.199999999997,
+        "p99_ns": 5789.0,
+        "p999_ns": 7912.05000000001,
+        "max_ns": 23230.0
       },
       "l1": {
         "n_samples": 10000,
-        "p50_ns": 138.0,
-        "p95_ns": 141.0,
-        "p99_ns": 153.0,
-        "p999_ns": 205.0520000000106,
-        "max_ns": 6681.0
+        "p50_ns": 136.0,
+        "p95_ns": 138.0,
+        "p99_ns": 147.0,
+        "p999_ns": 258.0030000000006,
+        "max_ns": 27416.0
       },
       "cache": {
         "n_samples": 10000,
-        "p50_ns": 147.0,
-        "p95_ns": 161.0,
-        "p99_ns": 171.0,
-        "p999_ns": 264.0260000000053,
-        "max_ns": 6249.0
+        "p50_ns": 140.0,
+        "p95_ns": 171.0,
+        "p99_ns": 191.0,
+        "p999_ns": 225.0010000000002,
+        "max_ns": 6741.0
+      },
+      "cache_d7_block_full": {
+        "n_samples": 10000,
+        "p50_ns": 66.0,
+        "p95_ns": 82.0,
+        "p99_ns": 92.0,
+        "p999_ns": 108.0,
+        "max_ns": 4367.0
       }
     },
     "runs": {
@@ -260,27 +268,35 @@
     "measured_c_latency_ns": {
       "l0": {
         "n_samples": 10000,
-        "p50_ns": 4800.0,
-        "p95_ns": 6028.0,
-        "p99_ns": 6399.040000000001,
-        "p999_ns": 10191.136000000028,
-        "max_ns": 35482.0
+        "p50_ns": 4811.0,
+        "p95_ns": 6047.0999999999985,
+        "p99_ns": 6645.01,
+        "p999_ns": 10791.274000000056,
+        "max_ns": 13140.0
       },
       "l1": {
         "n_samples": 10000,
         "p50_ns": 136.0,
-        "p95_ns": 140.0,
-        "p99_ns": 147.0,
-        "p999_ns": 233.0010000000002,
-        "max_ns": 6633.0
+        "p95_ns": 143.0,
+        "p99_ns": 154.0,
+        "p999_ns": 305.08900000001813,
+        "max_ns": 8406.0
       },
       "cache": {
         "n_samples": 10000,
-        "p50_ns": 152.0,
-        "p95_ns": 174.0,
-        "p99_ns": 189.0,
-        "p999_ns": 211.00700000000143,
-        "max_ns": 6489.0
+        "p50_ns": 157.0,
+        "p95_ns": 189.0,
+        "p99_ns": 211.0,
+        "p999_ns": 256.0030000000006,
+        "max_ns": 6316.0
+      },
+      "cache_d7_block_full": {
+        "n_samples": 10000,
+        "p50_ns": 77.0,
+        "p95_ns": 92.0,
+        "p99_ns": 108.0,
+        "p999_ns": 131.0,
+        "max_ns": 6137.0
       }
     },
     "runs": {
@@ -507,27 +523,35 @@
     "measured_c_latency_ns": {
       "l0": {
         "n_samples": 10000,
-        "p50_ns": 5352.5,
-        "p95_ns": 7130.149999999998,
-        "p99_ns": 9453.090000000002,
-        "p999_ns": 15365.09500000002,
-        "max_ns": 556783.0
+        "p50_ns": 5353.0,
+        "p95_ns": 6631.049999999999,
+        "p99_ns": 8190.570000000012,
+        "p999_ns": 15125.529000000108,
+        "max_ns": 32134.0
       },
       "l1": {
         "n_samples": 10000,
         "p50_ns": 137.0,
-        "p95_ns": 149.0,
-        "p99_ns": 169.0,
-        "p999_ns": 302.0030000000006,
-        "max_ns": 6334.0
+        "p95_ns": 148.0,
+        "p99_ns": 151.0,
+        "p999_ns": 269.0030000000006,
+        "max_ns": 7685.0
       },
       "cache": {
         "n_samples": 10000,
-        "p50_ns": 152.0,
-        "p95_ns": 175.0,
-        "p99_ns": 184.0,
-        "p999_ns": 217.00700000000143,
-        "max_ns": 7632.0
+        "p50_ns": 161.0,
+        "p95_ns": 188.0,
+        "p99_ns": 206.0,
+        "p999_ns": 263.01400000000285,
+        "max_ns": 8487.0
+      },
+      "cache_d7_block_full": {
+        "n_samples": 10000,
+        "p50_ns": 78.0,
+        "p95_ns": 96.0,
+        "p99_ns": 106.0,
+        "p999_ns": 126.0,
+        "max_ns": 6458.0
       }
     },
     "runs": {
@@ -619,44 +643,44 @@
         "attack_blocked_d4": 6,
         "attack_blocked_d7": 0,
         "attack_dropped_bus_off": 23,
-        "e2e_benign_disruption_rate_global": 0.051457,
-        "first_attempt_benign_disruption_rate": 0.051457,
-        "permanent_benign_loss_frames": 10410,
-        "permanent_benign_loss_rate": 0.047325,
+        "e2e_benign_disruption_rate_global": 0.051503,
+        "first_attempt_benign_disruption_rate": 0.051503,
+        "permanent_benign_loss_frames": 10422,
+        "permanent_benign_loss_rate": 0.047379,
         "worst_can_id_benign_disruption_rate": 0.218935,
         "worst_can_id": "0x0F9",
-        "benign_blocked_d4": 1589,
+        "benign_blocked_d4": 1588,
         "benign_blocked_d7": 0,
-        "benign_dropped_bus_off": 9730,
-        "benign_delivered_total": 209559,
+        "benign_dropped_bus_off": 9741,
+        "benign_delivered_total": 209547,
         "tec_max": 263,
         "error_warning_events": 698,
-        "error_passive_events": 701,
-        "bus_off_events": 681,
+        "error_passive_events": 702,
+        "bus_off_events": 682,
         "attacker_bus_off_events": 2,
-        "benign_ecu_bus_off_events": 679,
-        "retransmissions_scheduled": 22174,
-        "d4_aborts_no_s2_bytes": 22855,
-        "deadline_misses_d4": 1,
+        "benign_ecu_bus_off_events": 680,
+        "retransmissions_scheduled": 22191,
+        "d4_aborts_no_s2_bytes": 22873,
+        "deadline_misses_d4": 0,
         "deadline_misses_d7": 0,
         "suffix_divergences": 14658,
-        "stage2_dispatches": 131544,
+        "stage2_dispatches": 131535,
         "stage2_queue_drops": 0,
         "late_s2_state_skips": 0,
         "policy_telemetry": {
-          "stage2_dispatches": 131544,
-          "stage2_shadow_dispatches": 104882,
+          "stage2_dispatches": 131535,
+          "stage2_shadow_dispatches": 104874,
           "stage2_queue_drops": 0,
           "late_s2_state_skips": 0,
-          "allow_hits": 92675,
+          "allow_hits": 92672,
           "block_prefix_hits": 20264,
           "block_full_hits": 0,
           "quarantine_hits": 0,
           "contended_fail_closed": 0,
-          "l1_dt_hard_blocks": 176,
+          "l1_dt_hard_blocks": 172,
           "l1_payload_hard_blocks": 0,
           "l1_unseen_id_blocks": 0,
-          "l0_hard_blocks": 2416
+          "l0_hard_blocks": 2437
         },
         "cache_memory_bytes": 103832,
         "memory_breakdown_bytes": {
@@ -754,27 +778,35 @@
     "measured_c_latency_ns": {
       "l0": {
         "n_samples": 10000,
-        "p50_ns": 5352.5,
-        "p95_ns": 7130.149999999998,
-        "p99_ns": 9453.090000000002,
-        "p999_ns": 15365.09500000002,
-        "max_ns": 556783.0
+        "p50_ns": 5353.0,
+        "p95_ns": 6631.049999999999,
+        "p99_ns": 8190.570000000012,
+        "p999_ns": 15125.529000000108,
+        "max_ns": 32134.0
       },
       "l1": {
         "n_samples": 10000,
         "p50_ns": 137.0,
-        "p95_ns": 149.0,
-        "p99_ns": 169.0,
-        "p999_ns": 302.0030000000006,
-        "max_ns": 6334.0
+        "p95_ns": 148.0,
+        "p99_ns": 151.0,
+        "p999_ns": 269.0030000000006,
+        "max_ns": 7685.0
       },
       "cache": {
         "n_samples": 10000,
-        "p50_ns": 152.0,
-        "p95_ns": 175.0,
-        "p99_ns": 184.0,
-        "p999_ns": 217.00700000000143,
-        "max_ns": 7632.0
+        "p50_ns": 161.0,
+        "p95_ns": 188.0,
+        "p99_ns": 206.0,
+        "p999_ns": 263.01400000000285,
+        "max_ns": 8487.0
+      },
+      "cache_d7_block_full": {
+        "n_samples": 10000,
+        "p50_ns": 78.0,
+        "p95_ns": 96.0,
+        "p99_ns": 106.0,
+        "p999_ns": 126.0,
+        "max_ns": 6458.0
       }
     },
     "runs": {
@@ -866,13 +898,13 @@
         "attack_blocked_d4": 1515,
         "attack_blocked_d7": 0,
         "attack_dropped_bus_off": 38308,
-        "e2e_benign_disruption_rate_global": 0.043662,
-        "first_attempt_benign_disruption_rate": 0.043662,
+        "e2e_benign_disruption_rate_global": 0.043655,
+        "first_attempt_benign_disruption_rate": 0.043655,
         "permanent_benign_loss_frames": 5873,
         "permanent_benign_loss_rate": 0.041954,
         "worst_can_id_benign_disruption_rate": 0.322978,
         "worst_can_id": "0x0F9",
-        "benign_blocked_d4": 876,
+        "benign_blocked_d4": 875,
         "benign_blocked_d7": 0,
         "benign_dropped_bus_off": 5236,
         "benign_delivered_total": 134112,
@@ -884,7 +916,7 @@
         "benign_ecu_bus_off_events": 634,
         "retransmissions_scheduled": 26041,
         "d4_aborts_no_s2_bytes": 26867,
-        "deadline_misses_d4": 1,
+        "deadline_misses_d4": 0,
         "deadline_misses_d7": 0,
         "suffix_divergences": 9972,
         "stage2_dispatches": 87377,
@@ -900,10 +932,10 @@
           "block_full_hits": 0,
           "quarantine_hits": 0,
           "contended_fail_closed": 0,
-          "l1_dt_hard_blocks": 124,
+          "l1_dt_hard_blocks": 119,
           "l1_payload_hard_blocks": 0,
           "l1_unseen_id_blocks": 0,
-          "l0_hard_blocks": 1952
+          "l0_hard_blocks": 1956
         },
         "cache_memory_bytes": 103832,
         "memory_breakdown_bytes": {
@@ -1001,27 +1033,35 @@
     "measured_c_latency_ns": {
       "l0": {
         "n_samples": 10000,
-        "p50_ns": 5352.5,
-        "p95_ns": 7130.149999999998,
-        "p99_ns": 9453.090000000002,
-        "p999_ns": 15365.09500000002,
-        "max_ns": 556783.0
+        "p50_ns": 5353.0,
+        "p95_ns": 6631.049999999999,
+        "p99_ns": 8190.570000000012,
+        "p999_ns": 15125.529000000108,
+        "max_ns": 32134.0
       },
       "l1": {
         "n_samples": 10000,
         "p50_ns": 137.0,
-        "p95_ns": 149.0,
-        "p99_ns": 169.0,
-        "p999_ns": 302.0030000000006,
-        "max_ns": 6334.0
+        "p95_ns": 148.0,
+        "p99_ns": 151.0,
+        "p999_ns": 269.0030000000006,
+        "max_ns": 7685.0
       },
       "cache": {
         "n_samples": 10000,
-        "p50_ns": 152.0,
-        "p95_ns": 175.0,
-        "p99_ns": 184.0,
-        "p999_ns": 217.00700000000143,
-        "max_ns": 7632.0
+        "p50_ns": 161.0,
+        "p95_ns": 188.0,
+        "p99_ns": 206.0,
+        "p999_ns": 263.01400000000285,
+        "max_ns": 8487.0
+      },
+      "cache_d7_block_full": {
+        "n_samples": 10000,
+        "p50_ns": 78.0,
+        "p95_ns": 96.0,
+        "p99_ns": 106.0,
+        "p999_ns": 126.0,
+        "max_ns": 6458.0
       }
     },
     "runs": {
@@ -1113,13 +1153,13 @@
         "attack_blocked_d4": 2,
         "attack_blocked_d7": 0,
         "attack_dropped_bus_off": 8,
-        "e2e_benign_disruption_rate_global": 0.058375,
-        "first_attempt_benign_disruption_rate": 0.058375,
+        "e2e_benign_disruption_rate_global": 0.05837,
+        "first_attempt_benign_disruption_rate": 0.05837,
         "permanent_benign_loss_frames": 9709,
         "permanent_benign_loss_rate": 0.053942,
         "worst_can_id_benign_disruption_rate": 0.250626,
         "worst_can_id": "0x0F9",
-        "benign_blocked_d4": 1433,
+        "benign_blocked_d4": 1432,
         "benign_blocked_d7": 0,
         "benign_dropped_bus_off": 9074,
         "benign_delivered_total": 170281,
@@ -1129,9 +1169,9 @@
         "bus_off_events": 636,
         "attacker_bus_off_events": 2,
         "benign_ecu_bus_off_events": 634,
-        "retransmissions_scheduled": 20656,
-        "d4_aborts_no_s2_bytes": 21292,
-        "deadline_misses_d4": 1,
+        "retransmissions_scheduled": 20655,
+        "d4_aborts_no_s2_bytes": 21291,
+        "deadline_misses_d4": 0,
         "deadline_misses_d7": 0,
         "suffix_divergences": 12485,
         "stage2_dispatches": 109228,
@@ -1147,10 +1187,10 @@
           "block_full_hits": 0,
           "quarantine_hits": 0,
           "contended_fail_closed": 0,
-          "l1_dt_hard_blocks": 117,
+          "l1_dt_hard_blocks": 105,
           "l1_payload_hard_blocks": 0,
           "l1_unseen_id_blocks": 0,
-          "l0_hard_blocks": 2426
+          "l0_hard_blocks": 2436
         },
         "cache_memory_bytes": 103832,
         "memory_breakdown_bytes": {
@@ -1248,27 +1288,35 @@
     "measured_c_latency_ns": {
       "l0": {
         "n_samples": 10000,
-        "p50_ns": 5352.5,
-        "p95_ns": 7130.149999999998,
-        "p99_ns": 9453.090000000002,
-        "p999_ns": 15365.09500000002,
-        "max_ns": 556783.0
+        "p50_ns": 5353.0,
+        "p95_ns": 6631.049999999999,
+        "p99_ns": 8190.570000000012,
+        "p999_ns": 15125.529000000108,
+        "max_ns": 32134.0
       },
       "l1": {
         "n_samples": 10000,
         "p50_ns": 137.0,
-        "p95_ns": 149.0,
-        "p99_ns": 169.0,
-        "p999_ns": 302.0030000000006,
-        "max_ns": 6334.0
+        "p95_ns": 148.0,
+        "p99_ns": 151.0,
+        "p999_ns": 269.0030000000006,
+        "max_ns": 7685.0
       },
       "cache": {
         "n_samples": 10000,
-        "p50_ns": 152.0,
-        "p95_ns": 175.0,
-        "p99_ns": 184.0,
-        "p999_ns": 217.00700000000143,
-        "max_ns": 7632.0
+        "p50_ns": 161.0,
+        "p95_ns": 188.0,
+        "p99_ns": 206.0,
+        "p999_ns": 263.01400000000285,
+        "max_ns": 8487.0
+      },
+      "cache_d7_block_full": {
+        "n_samples": 10000,
+        "p50_ns": 78.0,
+        "p95_ns": 96.0,
+        "p99_ns": 106.0,
+        "p999_ns": 126.0,
+        "max_ns": 6458.0
       }
     },
     "runs": {
@@ -1495,27 +1543,35 @@
     "measured_c_latency_ns": {
       "l0": {
         "n_samples": 10000,
-        "p50_ns": 5352.5,
-        "p95_ns": 7130.149999999998,
-        "p99_ns": 9453.090000000002,
-        "p999_ns": 15365.09500000002,
-        "max_ns": 556783.0
+        "p50_ns": 5353.0,
+        "p95_ns": 6631.049999999999,
+        "p99_ns": 8190.570000000012,
+        "p999_ns": 15125.529000000108,
+        "max_ns": 32134.0
       },
       "l1": {
         "n_samples": 10000,
         "p50_ns": 137.0,
-        "p95_ns": 149.0,
-        "p99_ns": 169.0,
-        "p999_ns": 302.0030000000006,
-        "max_ns": 6334.0
+        "p95_ns": 148.0,
+        "p99_ns": 151.0,
+        "p999_ns": 269.0030000000006,
+        "max_ns": 7685.0
       },
       "cache": {
         "n_samples": 10000,
-        "p50_ns": 152.0,
-        "p95_ns": 175.0,
-        "p99_ns": 184.0,
-        "p999_ns": 217.00700000000143,
-        "max_ns": 7632.0
+        "p50_ns": 161.0,
+        "p95_ns": 188.0,
+        "p99_ns": 206.0,
+        "p999_ns": 263.01400000000285,
+        "max_ns": 8487.0
+      },
+      "cache_d7_block_full": {
+        "n_samples": 10000,
+        "p50_ns": 78.0,
+        "p95_ns": 96.0,
+        "p99_ns": 106.0,
+        "p999_ns": 126.0,
+        "max_ns": 6458.0
       }
     },
     "runs": {
@@ -1742,27 +1798,35 @@
     "measured_c_latency_ns": {
       "l0": {
         "n_samples": 10000,
-        "p50_ns": 5352.5,
-        "p95_ns": 7130.149999999998,
-        "p99_ns": 9453.090000000002,
-        "p999_ns": 15365.09500000002,
-        "max_ns": 556783.0
+        "p50_ns": 5353.0,
+        "p95_ns": 6631.049999999999,
+        "p99_ns": 8190.570000000012,
+        "p999_ns": 15125.529000000108,
+        "max_ns": 32134.0
       },
       "l1": {
         "n_samples": 10000,
         "p50_ns": 137.0,
-        "p95_ns": 149.0,
-        "p99_ns": 169.0,
-        "p999_ns": 302.0030000000006,
-        "max_ns": 6334.0
+        "p95_ns": 148.0,
+        "p99_ns": 151.0,
+        "p999_ns": 269.0030000000006,
+        "max_ns": 7685.0
       },
       "cache": {
         "n_samples": 10000,
-        "p50_ns": 152.0,
-        "p95_ns": 175.0,
-        "p99_ns": 184.0,
-        "p999_ns": 217.00700000000143,
-        "max_ns": 7632.0
+        "p50_ns": 161.0,
+        "p95_ns": 188.0,
+        "p99_ns": 206.0,
+        "p999_ns": 263.01400000000285,
+        "max_ns": 8487.0
+      },
+      "cache_d7_block_full": {
+        "n_samples": 10000,
+        "p50_ns": 78.0,
+        "p95_ns": 96.0,
+        "p99_ns": 106.0,
+        "p999_ns": 126.0,
+        "max_ns": 6458.0
       }
     },
     "runs": {
@@ -1992,42 +2056,42 @@
         "attack_blocked_d4": 0,
         "attack_blocked_d7": 0,
         "attack_dropped_bus_off": 0,
-        "e2e_benign_disruption_rate_global": 0.074813,
-        "first_attempt_benign_disruption_rate": 0.074813,
-        "permanent_benign_loss_frames": 5940,
-        "permanent_benign_loss_rate": 0.07425,
+        "e2e_benign_disruption_rate_global": 0.103225,
+        "first_attempt_benign_disruption_rate": 0.103225,
+        "permanent_benign_loss_frames": 8223,
+        "permanent_benign_loss_rate": 0.102788,
         "worst_can_id_benign_disruption_rate": 1.0,
         "worst_can_id": "0x4C1",
-        "benign_blocked_d4": 2855,
+        "benign_blocked_d4": 3307,
         "benign_blocked_d7": 0,
-        "benign_dropped_bus_off": 3130,
-        "benign_delivered_total": 74060,
+        "benign_dropped_bus_off": 4951,
+        "benign_delivered_total": 71777,
         "tec_max": 263,
-        "error_warning_events": 2816,
-        "error_passive_events": 2814,
-        "bus_off_events": 2810,
+        "error_warning_events": 3278,
+        "error_passive_events": 3276,
+        "bus_off_events": 3272,
         "attacker_bus_off_events": 0,
-        "benign_ecu_bus_off_events": 2810,
-        "retransmissions_scheduled": 87277,
-        "d4_aborts_no_s2_bytes": 90087,
-        "deadline_misses_d4": 10,
+        "benign_ecu_bus_off_events": 3272,
+        "retransmissions_scheduled": 101589,
+        "d4_aborts_no_s2_bytes": 104861,
+        "deadline_misses_d4": 0,
         "deadline_misses_d7": 0,
         "suffix_divergences": 5189,
-        "stage2_dispatches": 44857,
+        "stage2_dispatches": 44589,
         "stage2_queue_drops": 0,
         "late_s2_state_skips": 0,
         "policy_telemetry": {
-          "stage2_dispatches": 44857,
-          "stage2_shadow_dispatches": 38118,
+          "stage2_dispatches": 44589,
+          "stage2_shadow_dispatches": 37851,
           "stage2_queue_drops": 0,
           "late_s2_state_skips": 0,
-          "allow_hits": 34392,
+          "allow_hits": 32377,
           "block_prefix_hits": 108,
           "block_full_hits": 0,
           "quarantine_hits": 0,
           "contended_fail_closed": 0,
-          "l1_dt_hard_blocks": 91,
-          "l1_payload_hard_blocks": 89034,
+          "l1_dt_hard_blocks": 63,
+          "l1_payload_hard_blocks": 103826,
           "l1_unseen_id_blocks": 0,
           "l0_hard_blocks": 864
         },

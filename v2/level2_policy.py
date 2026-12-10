@@ -263,6 +263,7 @@ class Stage2TemporalHybrid:
         # Live runtime causal 4-frame history ring (reset before each test simulation!)
         self._live_hist: Dict[int, List[np.ndarray]] = {}
         self._live_last_ts: Dict[int, int] = {}
+        self._live_last_seq: Dict[int, int] = {}
         # Re-anchor state: slot -> list of (payload_f32, ts_ns) probes after a long stale gap
         self._reanchor_cand: Dict[int, List[Tuple[np.ndarray, int]]] = {}
         self._last_reanchor_hist: Dict[int, List[Tuple[bytes, int]]] = {}
@@ -272,6 +273,7 @@ class Stage2TemporalHybrid:
     def reset_live_history(self) -> None:
         self._live_hist.clear()
         self._live_last_ts.clear()
+        self._live_last_seq.clear()
         self._reanchor_cand.clear()
         self._last_reanchor_hist.clear()
 
@@ -283,11 +285,17 @@ class Stage2TemporalHybrid:
             tot += int(qm.memory_bytes)
         return tot
 
-    def commit_live_benign(self, can_id: int, ts_ns: int, payload_8: bytes) -> None:
-        """Update Stage 2's causal 4-frame history strictly on approved ALLOW frames."""
+    def commit_live_benign(
+        self, can_id: int, ts_ns: int, payload_8: bytes, seq: Optional[int] = None
+    ) -> bool:
+        """Update Stage 2's causal 4-frame history strictly monotonically on approved ALLOW frames."""
         sl = self.id_to_slot.get(can_id, -1)
         if sl < 0:
-            return
+            return False
+        if seq is not None:
+            if int(seq) <= self._live_last_seq.get(sl, -1):
+                return False
+            self._live_last_seq[sl] = int(seq)
         self._reanchor_cand.pop(sl, None)
         arr = np.frombuffer(payload_8, dtype=np.uint8).copy()
         mu_dt = self.mu_dt_ns.get(sl, 0.0)
@@ -301,11 +309,12 @@ class Stage2TemporalHybrid:
             if len(r) > 4:
                 r.pop()
         self._live_last_ts[sl] = ts_ns
+        return True
 
     def warmup_live(self, ids: np.ndarray, ts: np.ndarray, payloads: np.ndarray) -> None:
         self.reset_live_history()
         for i in range(len(ids)):
-            self.commit_live_benign(int(ids[i]), int(ts[i]), payloads[i].tobytes())
+            self.commit_live_benign(int(ids[i]), int(ts[i]), payloads[i].tobytes(), seq=i + 1)
 
     def eval_one(
         self, can_id: int, payload_8: bytes, ts_ns: int = 0, g_eff: int = 1
@@ -581,6 +590,7 @@ class Marco2IntegratedPolicy:
         exec_l1_sampler: Optional[Callable[[], int]] = None,
         exec_l2_sampler: Optional[Callable[[], int]] = None,
         exec_cache_sampler: Optional[Callable[[], int]] = None,
+        exec_d7_sampler: Optional[Callable[[], int]] = None,
     ) -> None:
         self.art = l1_artifacts
         self.q0 = l1_artifacts.qmodel_l0
@@ -596,6 +606,7 @@ class Marco2IntegratedPolicy:
         self.exec_l1_sampler = exec_l1_sampler
         self.exec_l2_sampler = exec_l2_sampler
         self.exec_cache_sampler = exec_cache_sampler
+        self.exec_d7_sampler = exec_d7_sampler
 
         self._buf5 = np.empty(5, dtype=np.uint8)
         self._buf5_ptr = self._buf5.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
@@ -657,6 +668,11 @@ class Marco2IntegratedPolicy:
             return int(self.exec_cache_sampler())
         return int(self.ccfg.sim_exec_d7_ns)
 
+    def _sample_d7_ns(self) -> int:
+        if self.exec_d7_sampler is not None:
+            return int(self.exec_d7_sampler())
+        return int(self.ccfg.sim_exec_d7_ns)
+
     def warmup_from_trace(self, ids: np.ndarray, ts: np.ndarray, payloads: np.ndarray) -> None:
         if self.l2 is not None:
             self.l2.reset_histories()
@@ -692,7 +708,8 @@ class Marco2IntegratedPolicy:
                 ok = self.caches.t2_commit_temporal(sl, seq, ts_ns, p8)
             if not ok:
                 self.late_s2_state_skips += 1
-        self.stage2.commit_live_benign(cid, ts_ns, p8)
+                return
+        self.stage2.commit_live_benign(cid, ts_ns, p8, seq=seq)
 
     def advance_time(self, sim_t_ns: int) -> None:
         while self._s2_heap and self._s2_heap[0][0] <= sim_t_ns:
@@ -723,20 +740,42 @@ class Marco2IntegratedPolicy:
                     sl = self.l1.id_to_slot.get(cid, -1)
                     traj = self.stage2._last_reanchor_hist.pop(sl, None) if sl >= 0 else None
                     if traj and sl >= 0:
-                        # Seed 4-frame trajectory in chronological order preserving true velocity!
-                        self.stage2._live_hist[sl] = [
-                            np.frombuffer(pb, dtype=np.uint8).copy() for pb, _ in reversed(traj)
-                        ]
-                        self.stage2._live_last_ts[sl] = int(traj[-1][1])
-                        self.stage2._reanchor_cand.pop(sl, None)
-                        if self.l2 is not None:
-                            for pb, t_v in traj:
-                                self._seq_offset += 1
-                                self.l2.t2_commit_and_precompute(
-                                    self.caches, sl, seq + self._seq_offset, int(t_v), pb
-                                )
+                        # Strict monotonic guard: never roll back C11/L2 or AR8 on a late re-anchor!
+                        if seq <= self.stage2._live_last_seq.get(sl, -1):
+                            self.late_s2_state_skips += 1
                         else:
-                            self.caches.t2_commit_temporal(sl, seq, frame_ts_ns, p8)
+                            if self.l2 is not None:
+                                any_ok = False
+                                base_seq = seq
+                                last_seq = base_seq
+                                for k_step, (pb, t_v) in enumerate(traj, start=1):
+                                    # Reserve 3 extra monotonic sequence IDs without double-adding _seq_offset!
+                                    if k_step > 1:
+                                        self._seq_offset += 1
+                                    last_seq = base_seq + (k_step - 1)
+                                    if self.l2.t2_commit_and_precompute(
+                                        self.caches, sl, last_seq, int(t_v), pb
+                                    ):
+                                        any_ok = True
+                                if not any_ok:
+                                    self.late_s2_state_skips += 1
+                                else:
+                                    self.stage2._live_hist[sl] = [
+                                        np.frombuffer(pb, dtype=np.uint8).copy() for pb, _ in reversed(traj)
+                                    ]
+                                    self.stage2._live_last_ts[sl] = int(traj[-1][1])
+                                    self.stage2._live_last_seq[sl] = int(last_seq)
+                                    self.stage2._reanchor_cand.pop(sl, None)
+                            else:
+                                if not self.caches.t2_commit_temporal(sl, seq, frame_ts_ns, p8):
+                                    self.late_s2_state_skips += 1
+                                else:
+                                    self.stage2._live_hist[sl] = [
+                                        np.frombuffer(pb, dtype=np.uint8).copy() for pb, _ in reversed(traj)
+                                    ]
+                                    self.stage2._live_last_ts[sl] = int(traj[-1][1])
+                                    self.stage2._live_last_seq[sl] = int(seq)
+                                    self.stage2._reanchor_cand.pop(sl, None)
                     else:
                         self._commit_benign_state(cid, seq, frame_ts_ns, p8)
                 else:
@@ -843,7 +882,7 @@ class Marco2IntegratedPolicy:
         ra = self.l1.eval_phase_a(self.caches, info.can_id, info.ts_ns)
         self._ra = ra
         if ra.id_action_zone == L1_ZONE_HARD:
-            return PhaseOutcome(Decision.BLOCK_D4, exec_ns=100, reason="L1_PROVISIONED_UNSEEN_ID")
+            return PhaseOutcome(Decision.BLOCK_D4, exec_ns=self._sample_l1_ns(), reason="L1_PROVISIONED_UNSEEN_ID")
         return None
 
     def on_phase_b1(self, info: PhaseB1Info) -> PhaseOutcome:
@@ -863,23 +902,23 @@ class Marco2IntegratedPolicy:
         r_bp = self.caches.lookup_block_prefix(cid, p5, now)
         if r_bp.hit:
             self.block_prefix_hits += 1
-            return PhaseOutcome(Decision.BLOCK_D4, exec_ns=200, reason="CACHE2_BLOCK_PREFIX")
+            return PhaseOutcome(Decision.BLOCK_D4, exec_ns=self._sample_cache_ns(), reason="CACHE2_BLOCK_PREFIX")
         if r_bp.contended:
             self.contended_fail_closed += 1
-            return PhaseOutcome(Decision.BLOCK_D4, exec_ns=200, reason="CACHE2_BLOCK_PREFIX_CONTENDED_FC")
+            return PhaseOutcome(Decision.BLOCK_D4, exec_ns=self._sample_cache_ns(), reason="CACHE2_BLOCK_PREFIX_CONTENDED_FC")
 
         # 2. Cadence Guard R_dt BEFORE Cache2_ALLOW
         if ra.cadence_zone == L1_ZONE_HARD:
             self.l1_dt_hard_blocks += 1
             self._cur_src_mask |= SRC_R_DT
-            return PhaseOutcome(Decision.BLOCK_D4, exec_ns=self.cfg.sim_exec_l1_ns, reason="L1_DT_HARD")
+            return PhaseOutcome(Decision.BLOCK_D4, exec_ns=self._sample_l1_ns() + self._sample_cache_ns(), reason="L1_DT_HARD")
 
         if ra.cadence_zone == L1_ZONE_SOFT:
             self._cur_src_mask |= SRC_R_DT
             if self._stage2_queue_full():
                 self.stage2_queue_drops += 1
-                return PhaseOutcome(Decision.BLOCK_D4, exec_ns=self.cfg.sim_exec_l1_ns, reason="L1_DT_QFULL")
-            return PhaseOutcome(Decision.SOFT_SUSPECT, exec_ns=self.cfg.sim_exec_l1_ns, reason="L1_DT_SOFT")
+                return PhaseOutcome(Decision.BLOCK_D4, exec_ns=self._sample_l1_ns() + self._sample_cache_ns(), reason="L1_DT_QFULL")
+            return PhaseOutcome(Decision.SOFT_SUSPECT, exec_ns=self._sample_l1_ns() + self._sample_cache_ns(), reason="L1_DT_SOFT")
 
         # 3. Quarantine check (PENDING_SUFFIX_AUDIT; Fail-Closed/inspect on contention!)
         in_local_q = self.caches.t1_quarantine_check(cid, p5, now)
@@ -888,11 +927,12 @@ class Marco2IntegratedPolicy:
             self.quarantine_hits += 1
             self._cur_in_quarantine = True
             self._cur_src_mask |= SRC_SUFFIX_DIV
+            q_exec = self._sample_l1_ns() + self._sample_cache_ns()
             if self.ccfg.strict_quarantine_block or self._stage2_queue_full():
                 if self._stage2_queue_full():
                     self.stage2_queue_drops += 1
-                return PhaseOutcome(Decision.BLOCK_D4, exec_ns=250, reason="QUAR_FAIL_CLOSED")
-            return PhaseOutcome(Decision.SOFT_SUSPECT, exec_ns=250, reason="QUAR_OBSERVE")
+                return PhaseOutcome(Decision.BLOCK_D4, exec_ns=q_exec, reason="QUAR_FAIL_CLOSED")
+            return PhaseOutcome(Decision.SOFT_SUSPECT, exec_ns=q_exec, reason="QUAR_OBSERVE")
 
         # 4. Evaluate Level 2 causal residual on `active_mask` bytes + Phase-Invariant Domain Guard
         #    on excluded (`~active_mask`: MUX / SWITCH / NOISY) prefix bytes so NO byte goes unmonitored!
@@ -933,7 +973,7 @@ class Marco2IntegratedPolicy:
                 self.id_traj_guard_blocks += 1
                 return PhaseOutcome(
                     Decision.BLOCK_D4,
-                    exec_ns=self.cfg.sim_exec_l1_ns + self.cfg.sim_exec_l2_b1_ns,
+                    exec_ns=self._sample_l1_ns() + self._sample_cache_ns() + (self._sample_l2_ns() if used_l2 else 0),
                     reason="L2_CONFIRMED_TRAJ_GUARD",
                 )
 
@@ -944,7 +984,11 @@ class Marco2IntegratedPolicy:
                 self.allow_hits += 1
                 self._cur_allow_hit = True
                 self._cur_expected_suffix = int(r_al.suffix_u24)
-                return PhaseOutcome(Decision.ALLOW, exec_ns=200, reason="CACHE2_ALLOW_D7_AUDIT")
+                return PhaseOutcome(
+                    Decision.ALLOW,
+                    exec_ns=self._sample_l1_ns() + self._sample_cache_ns() + (self._sample_l2_ns() if used_l2 else 0),
+                    reason="CACHE2_ALLOW_D7_AUDIT",
+                )
 
         # 6. Level 0 (`QuantIsolationForest 5F`) + Orthogonal Fusion
         b = self._buf5
@@ -988,14 +1032,15 @@ class Marco2IntegratedPolicy:
         p8 = info.payload_8
         now = info.ts_ns
         seq = info.frame_seq + self._seq_offset
+        d7_ns = self._sample_d7_ns()
 
         r_bf = self.caches.lookup_block_full(cid, p8, now)
         if r_bf.hit:
             self.block_full_hits += 1
-            return PhaseOutcome(Decision.BLOCK_D7, exec_ns=self.ccfg.sim_exec_d7_ns, reason="CACHE2_BLOCK_FULL_75B")
+            return PhaseOutcome(Decision.BLOCK_D7, exec_ns=d7_ns, reason="CACHE2_BLOCK_FULL_75B")
         if r_bf.contended:
             self.contended_fail_closed += 1
-            return PhaseOutcome(Decision.BLOCK_D7, exec_ns=self.ccfg.sim_exec_d7_ns, reason="CACHE2_BLOCK_FULL_CONTENDED_FC")
+            return PhaseOutcome(Decision.BLOCK_D7, exec_ns=d7_ns, reason="CACHE2_BLOCK_FULL_CONTENDED_FC")
 
         if self._cur_allow_hit:
             rx_suf = (p8[5] << 16) | (p8[6] << 8) | p8[7]
@@ -1011,23 +1056,23 @@ class Marco2IntegratedPolicy:
                     self.stage2_queue_drops += 1
                     return PhaseOutcome(
                         Decision.BLOCK_D7,
-                        exec_ns=self.ccfg.sim_exec_d7_ns,
+                        exec_ns=d7_ns,
                         reason="SUFFIX_DIV_QFULL_FAIL_CLOSED",
                         suffix_divergence=True,
                         stage2_queue_drop=True,
                     )
                 return PhaseOutcome(
                     Decision.SOFT_SUSPECT,
-                    exec_ns=self.ccfg.sim_exec_d7_ns,
+                    exec_ns=d7_ns,
                     reason="SUFFIX_DIV_S2",
                     suffix_divergence=True,
                 )
 
         if self._cur_in_quarantine and self._stage2_queue_full():
             self.stage2_queue_drops += 1
-            return PhaseOutcome(Decision.BLOCK_D7, exec_ns=self.ccfg.sim_exec_d7_ns, reason="QUAR_D7_FAIL_CLOSED")
+            return PhaseOutcome(Decision.BLOCK_D7, exec_ns=d7_ns, reason="QUAR_D7_FAIL_CLOSED")
 
-        return PhaseOutcome(Decision.ALLOW, exec_ns=self.ccfg.sim_exec_d7_ns)
+        return PhaseOutcome(Decision.ALLOW, exec_ns=d7_ns)
 
     def on_phase_c_eof(self, info: PhaseB2Info, final_decision: Decision) -> None:
         cid = info.can_id

@@ -89,20 +89,27 @@ def _fit_family_models(sp: ChronoSplit) -> Dict[str, Any]:
     lat_vecs, lat_summaries = _measure_rt_c_latency_profiles(
         art_l1.qmodel_l0, art_l1.l1_engine, sp.cal.can_id, sp.cal.ts_ns, sp.cal.payload
     )
-    # Also measure real C Level 2 Phase B1 latency via CLOCK_MONOTONIC_RAW
+    # Measure real C Level 2 Phase B1 latency independently for EACH L2 architecture via CLOCK_MONOTONIC_RAW
     n_b2 = min(10_000, len(sp.cal))
-    tmp_c2 = IpsCachesC11(allow_sets=8, block_prefix_sets=4, block_full_sets=4, c1_quar_sets=4)
-    ar4_i16.reset_histories()
     slots_b2 = np.array([id_to_slot.get(int(c), -1) for c in sp.cal.can_id[:n_b2]], dtype=np.int16)
-    for i in range(min(2000, len(sp.train))):
-        sl = id_to_slot.get(int(sp.train.can_id[-2000 + i]), -1)
-        if sl >= 0:
-            ar4_i16.t2_commit_and_precompute(
-                tmp_c2, sl, i + 1, int(sp.train.ts_ns[-2000 + i]), sp.train.payload[-2000 + i].tobytes()
-            )
-    l2_b1_ns = ar4_i16.bench_phase_b1_ns(tmp_c2, slots_b2, sp.cal.payload[:n_b2, :5])
-    lat_vecs["l2_b1"] = l2_b1_ns
-    lat_summaries["l2_b1"] = _summarize_ns(l2_b1_ns)
+    warm_n = min(2000, len(sp.train))
+    for l2_key, l2_model in [
+        ("l2_b1_ar4_f32", ar4_f32),
+        ("l2_b1_ar4_i16", ar4_i16),
+        ("l2_b1_mlp_perid", mlp_perid),
+        ("l2_b1_mlp_shared", mlp_shared),
+    ]:
+        tmp_c2 = IpsCachesC11(allow_sets=8, block_prefix_sets=4, block_full_sets=4, c1_quar_sets=4)
+        l2_model.reset_histories()
+        for i in range(warm_n):
+            sl = id_to_slot.get(int(sp.train.can_id[-warm_n + i]), -1)
+            if sl >= 0:
+                l2_model.t2_commit_and_precompute(
+                    tmp_c2, sl, i + 1, int(sp.train.ts_ns[-warm_n + i]), sp.train.payload[-warm_n + i].tobytes()
+                )
+        v_ns = l2_model.bench_phase_b1_ns(tmp_c2, slots_b2, sp.cal.payload[:n_b2, :5])
+        lat_vecs[l2_key] = v_ns
+        lat_summaries[l2_key] = _summarize_ns(v_ns)
 
     return {
         "art_l1": art_l1,
@@ -196,12 +203,12 @@ def main() -> None:
         w_pay = sp.cal.payload[-warm_tail:]
 
         policy_specs = [
-            ("Marco1_L1_k1", "m1", None, 1),
-            ("Marco1_L1_TempS2_k2", "m2", None, 2),
-            ("Marco2_AR4_f32_k2", "m2", fm["ar4_f32"], 2),
-            ("Marco2_AR4_i16_k2", "m2", fm["ar4_i16"], 2),
-            ("Marco2_MLP_PerID_k2", "m2", fm["mlp_perid"], 2),
-            ("Marco2_MLP_Shared_k2", "m2", fm["mlp_shared"], 2),
+            ("Marco1_L1_k1", "m1", None, 1, None),
+            ("Marco1_L1_TempS2_k2", "m2", None, 2, None),
+            ("Marco2_AR4_f32_k2", "m2", fm["ar4_f32"], 2, "l2_b1_ar4_f32"),
+            ("Marco2_AR4_i16_k2", "m2", fm["ar4_i16"], 2, "l2_b1_ar4_i16"),
+            ("Marco2_MLP_PerID_k2", "m2", fm["mlp_perid"], 2, "l2_b1_mlp_perid"),
+            ("Marco2_MLP_Shared_k2", "m2", fm["mlp_shared"], 2, "l2_b1_mlp_shared"),
         ]
 
         sc_out: Dict[str, Any] = {
@@ -210,12 +217,13 @@ def main() -> None:
             "multi_ecu8": {},
         }
 
-        for pname, kind, l2_obj, k_conf in policy_specs:
+        for pname, kind, l2_obj, k_conf, l2_lat_key in policy_specs:
             caches = IpsCachesC11(allow_sets=128, block_prefix_sets=64, block_full_sets=64, c1_quar_sets=64, stage2_q_max=64)
             l0_s = EmpiricalLatencySampler(fm["lat_vecs"]["l0"])
             l1_s = EmpiricalLatencySampler(fm["lat_vecs"]["l1"])
             c_s = EmpiricalLatencySampler(fm["lat_vecs"]["cache"])
-            l2_s = EmpiricalLatencySampler(fm["lat_vecs"]["l2_b1"])
+            d7_s = EmpiricalLatencySampler(fm["lat_vecs"]["cache_d7_block_full"])
+            l2_s = EmpiricalLatencySampler(fm["lat_vecs"][l2_lat_key]) if l2_lat_key is not None else None
             if kind == "m1":
                 pol: Any = Marco1IntegratedPolicy(
                     fm["art_l1"],
@@ -226,6 +234,7 @@ def main() -> None:
                     exec_d4_sampler=l0_s,
                     exec_l1_sampler=l1_s,
                     exec_cache_sampler=c_s,
+                    exec_d7_sampler=d7_s,
                 )
                 s2_c_bytes = fm["s2_static"].memory_bytes
             else:
@@ -240,6 +249,7 @@ def main() -> None:
                     exec_l1_sampler=l1_s,
                     exec_l2_sampler=l2_s,
                     exec_cache_sampler=c_s,
+                    exec_d7_sampler=d7_s,
                 )
                 s2_c_bytes = fm["s2_temp"].memory_bytes
             pol.warmup_from_trace(w_ids, w_ts, w_pay)
@@ -276,16 +286,17 @@ def main() -> None:
 
         # MultiECU8 sensitivity on key availability scenarios (comparing Marco1_L1_k1 vs AR4_f32 vs MLP_Shared)
         if run_multi_ecu:
-            for pname, kind, l2_obj, k_conf in [
-                ("Marco1_L1_k1", "m1", None, 1),
-                ("Marco2_AR4_f32_k2", "m2", fm["ar4_f32"], 2),
-                ("Marco2_MLP_Shared_k2", "m2", fm["mlp_shared"], 2),
+            for pname, kind, l2_obj, k_conf, l2_lat_key in [
+                ("Marco1_L1_k1", "m1", None, 1, None),
+                ("Marco2_AR4_f32_k2", "m2", fm["ar4_f32"], 2, "l2_b1_ar4_f32"),
+                ("Marco2_MLP_Shared_k2", "m2", fm["mlp_shared"], 2, "l2_b1_mlp_shared"),
             ]:
                 caches = IpsCachesC11(allow_sets=128, block_prefix_sets=64, block_full_sets=64, c1_quar_sets=64, stage2_q_max=64)
                 l0_s = EmpiricalLatencySampler(fm["lat_vecs"]["l0"])
                 l1_s = EmpiricalLatencySampler(fm["lat_vecs"]["l1"])
                 c_s = EmpiricalLatencySampler(fm["lat_vecs"]["cache"])
-                l2_s = EmpiricalLatencySampler(fm["lat_vecs"]["l2_b1"])
+                d7_s = EmpiricalLatencySampler(fm["lat_vecs"]["cache_d7_block_full"])
+                l2_s = EmpiricalLatencySampler(fm["lat_vecs"][l2_lat_key]) if l2_lat_key is not None else None
                 if kind == "m1":
                     pol = Marco1IntegratedPolicy(
                         fm["art_l1"],
@@ -296,6 +307,7 @@ def main() -> None:
                         exec_d4_sampler=l0_s,
                         exec_l1_sampler=l1_s,
                         exec_cache_sampler=c_s,
+                        exec_d7_sampler=d7_s,
                     )
                 else:
                     pol = Marco2IntegratedPolicy(
@@ -309,6 +321,7 @@ def main() -> None:
                         exec_l1_sampler=l1_s,
                         exec_l2_sampler=l2_s,
                         exec_cache_sampler=c_s,
+                        exec_d7_sampler=d7_s,
                     )
                 pol.warmup_from_trace(w_ids, w_ts, w_pay)
                 sim_cfg = SimConfigV2(
