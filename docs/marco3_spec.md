@@ -48,20 +48,21 @@ O Marco 3 investiga se a **consistência causal inter-ID** oferece ganho discrim
 2. **`L3_ATTN_FIFO16` (Ablação de Memória Global FIFO-16):** mesma atenção, porém restrita aos últimos `16` quadros benignos globais do barramento (mede a degradação por *eviction* de parceiros lentos de `100–250 ms`).
 3. **`L3_LINEAR` (*Cross-ID Sparse Linear / Ridge* sobre `PerIdKVCache`):** *baseline* simples e rápido de pesos fixos.
 
-### 2.1 Separação Estrita entre Treino, Seleção de Modelo e Calibração (Sem Reutilização de Validação)
+### 2.1 Separação Estrita entre Treino, Seleção de Modelo, Validação Estatística e Calibração (4 Vias, Zero Reutilização)
 
-Sem alterar o particionamento global do projeto (`Bloco 1` $\le$ `Bloco 2` $\le$ `Bloco 3`), o **Bloco 1** é subdividido em **três partições cronológicas contíguas e disjuntas**:
+Sem alterar o particionamento global do projeto (`Bloco 1` $\le$ `Bloco 2` $\le$ `Bloco 3`), o **Bloco 1** é subdividido em **quatro partições cronológicas contíguas e disjuntas**:
 
 | Partição | Fração Cronológica | Responsabilidade Exclusiva |
 | :--- | :---: | :--- |
-| **`B1_fit`** | `0% – 60%` do Bloco 1 | Estatísticas de normalização ($\mu_m, s_m$), ranking inicial de parceiros $\mathcal{N}_i$ e ajuste dos pesos (`L3_ATTN`, `L3_LINEAR`). |
-| **`B1_select`** | `60% – 80%` do Bloco 1 | *Early stopping* de `L3_ATTN`, escolha de $\lambda$ Ridge, teste de permutação circular em blocos contra correlação espúria e ativação seletiva de `l3_active_mask`. |
-| **`B1_cal`** | `80% – 100%` do Bloco 1 | Estimativa **independente** da escala robusta $\sigma_{\text{L3}, i, b}$ e dos quantis de resíduos $Q^{\text{B1-cal}}(R_{\text{L3}})$ (zero reutilização dos dados que escolheram hiperparâmetros ou bytes!). |
-| **`Bloco 2`** | Bloco 2 (held-out) | Calibração cronológica final ($\max(Q^{\text{B1-cal}}, Q^{\text{Bloco 2}})$), garantindo proteção contra estacionariedade local. |
-| **`Bloco 3`** | Bloco 3 (teste cego) | Avaliação cega pareada (intocado durante todo o treino, seleção e calibração). |
+| **`B1_fit`** | `0% – 55%` do Bloco 1 | Estatísticas de normalização ($\mu_m, s_m$), ranking inicial de parceiros $\mathcal{N}_i$ e ajuste dos pesos (`L3_ATTN`, `L3_LINEAR`). |
+| **`B1_es`** | `55% – 70%` do Bloco 1 | *Early stopping* de `L3_ATTN`, escolha de $\lambda$ Ridge, poda inicial de parceiros e re-poda Pass 1 $\to$ Pass 2 (nunca usada na validação estatística final!). |
+| **`B1_gate`** | `70% – 90%` do Bloco 1 | **Tocada estritamente uma única vez** sobre o modelo congelado para $R^2_{\text{gate}}$, teste de permutação circular em blocos ($B = 2.000$, deslocamento mínimo efetivo $\ge 5\,\text{s}$ auditado) e controle global **Benjamini-Hochberg FDR ($q = 0{,}01$)** que define `l3_active_mask`. |
+| **`B1_cal`** | `90% – 100%` do Bloco 1 | Estimativa **independente** da escala robusta $\sigma_{\text{L3}, i, b}$ e dos quantis de resíduos $Q^{\text{B1-cal}}(R_{\text{L3}})$ (zero reutilização de `B1_es` ou `B1_gate`!). |
+| **`Bloco 2`** | Bloco 2 (held-out) | Calibração cronológica final ($\max(Q^{\text{B1-cal}}, Q^{\text{Bloco 2}})$) + guarda de estacionariedade. |
+| **`Bloco 3`** | Bloco 3 (teste cego) | Avaliação cega pareada (intocado durante todo o treino, seleção, validação e calibração). |
 
 **Critérios formais de seleção de parceiros e ativação de `l3_active_mask`:**
-1. **Parceiros candidatos $\mathcal{N}_i$ ($|\mathcal{N}_i| \le M_{\text{ctx}} = 16$, em `B1_fit`):**
+1. **Parceiros candidatos $\mathcal{N}_i$ ($|\mathcal{N}_i| \le M_{\text{ctx}} = 16$, em `B1_fit` $\to$ `B1_es`):**
    * Exclui estritamente o próprio ID (`partner_slot != slot_i`).
    * Exige fração de validade causal ($\Delta\tau \le T_{\max}(m)$) $\ge 80\%$ em `B1_fit`, com limite de frescor:
 
@@ -69,18 +70,18 @@ Sem alterar o particionamento global do projeto (`Bloco 1` $\le$ `Bloco 2` $\le$
      T_{\max}(m) = \min\!\Big(T_{\text{cap}},\; \max\!\big(T_{\min},\; \kappa \cdot \mu_{\Delta t, m}\big)\Big), \quad \kappa = 5,\; T_{\min} = 100\,\text{ms},\; T_{\text{cap}} = 1000\,\text{ms}
      $$
 
-   * Seleciona os até `16` IDs parceiros distintos com maior $\max_{b' \in \text{active}(m)} |r(x_{i,b}, x_{m,b'})| \ge 0{,}60$ em `B1_fit`, aplicando em seguida **poda de parceiros não-estacionários em `B1_select`** (mantendo apenas parceiros cujo preditor Ridge individual atinge $R^2_{\text{select}}(p) \ge 0{,}50$, descartando sinais térmicos/monotônicos em deriva sem tocar no Bloco 3) e **refinamento pós-seleção** removendo parceiros residuais que só previam bytes candidatos descartados de `l3_active_mask`.
-2. **Controle contra correlações espúrias por múltiplas comparações (em `B1_select`):**
-   * Para cada par candidato `(ID i, byte b)`, após obter a predição $\hat{y}^{\text{cross}}_{i,t,b}$ em `B1_select`, aplica-se um **teste de permutação circular em blocos (*circular block shift*)** preservando integralmente a autocorrelação das séries: executam-se $B = 200$ deslocamentos circulares aleatórios determinísticos (`seed = 42`) da série predita $\hat{y}$ com deslocamento mínimo correspondente a $\ge 5\,\text{s}$ (respeitando `min_shift <= N/4`), calculando ${R^2_{\text{perm}}}^{(k)}$.
-   * O valor-p empírico é $p_{\text{block}} = \frac{1 + \sum_{k=1}^{B} \mathbb{I}[{R^2_{\text{perm}}}^{(k)} \ge R^2_{\text{select}}]}{B + 1}$.
-3. **Ativação de `l3_active_mask` (em `B1_select` + guarda de estacionariedade no `Bloco 2`, independente de `B1_cal`):**
+   * Seleciona os até `16` IDs parceiros distintos com maior $\max_{b' \in \text{active}(m)} |r(x_{i,b}, x_{m,b'})| \ge 0{,}60$ em `B1_fit`, aplicando **poda de parceiros não-estacionários estritamente em `B1_es`** ($R^2_{\text{es}}(p) \ge 0{,}40$) e **re-poda Pass 1 $\to$ Pass 2 estritamente em `B1_fit -> B1_es`** antes de tocar `B1_gate`.
+2. **Controle global contra correlações espúrias por múltiplas comparações (uma única passagem em `B1_gate`):**
+   * Para cada par candidato `(ID i, byte b)`, após congelar o modelo final, aplica-se em `B1_gate` o **teste de permutação circular em blocos (*circular block shift*)** via correlação cruzada circular exata em $\mathcal{O}(n\log n)$: $B = 2.000$ deslocamentos circulares aleatórios determinísticos com deslocamento mínimo de `5,0 s`, registrando `effective_min_shift_s` e `min_shift_s_satisfied = (shift_frames <= n // 4)` no JSON de seleção (rejeitando qualquer byte onde `5,0 s` tenha sido truncado).
+   * Sobre o conjunto completo de todas as $M$ hipóteses `(slot, byte)` testadas no veículo, aplica-se controle global **Benjamini-Hochberg FDR ($q = 0{,}01$)**, registrando `p_block`, `bh_fdr_q_adj`, `bh_fdr_pass` e `n_hypotheses_tested`.
+3. **Ativação de `l3_active_mask` (estritamente em `B1_gate` + guarda de estacionariedade no `Bloco 2`, independente de `B1_es` e `B1_cal`):**
    * O bit $b \in \{0..4\}$ de `l3_active_mask(i)` é ativado (`1`) **se e somente se**:
 
      $$
-     R^2_{\text{select}}(i, b) \ge 0{,}70 \;\land\; p_{\text{block}}(i, b) < 0{,}01 \;\land\; \text{span}_{\text{select}}(i, b) \ge 10 \;\land\; Q_{0.99}^{\text{select}}(|e|) \le 0{,}35 \cdot \text{span}_{\text{select}}(i, b)
+     R^2_{\text{gate}}(i, b) \ge 0{,}70 \;\land\; \text{min\_shift\_s\_satisfied} \;\land\; \text{BH-FDR}_{q=0{,}01}(i, b) \;\land\; \text{span}_{\text{gate}}(i, b) \ge 10 \;\land\; Q_{0.99}^{\text{gate}}(|e|) \le 0{,}35 \cdot \text{span}_{\text{gate}}(i, b)
      $$
 
-     além do **guarda de estacionariedade no `Bloco 2`** (rejeitando bytes com deriva térmica/covariada monotônica onde $Q_{0.95}^{\text{Bloco 2}}(|e|) > 0{,}35 \cdot \text{span}_{\text{select}}$ ou $R^2_{\text{Bloco 2}} < 0{,}50$ em trechos não-planos, sem jamais consultar o Bloco 3).
+     além do **guarda de estacionariedade no `Bloco 2`** (rejeitando bytes com deriva térmica/covariada monotônica onde $Q_{0.95}^{\text{Bloco 2}}(|e|) > 0{,}35 \cdot \text{span}_{\text{gate}}$ ou $R^2_{\text{Bloco 2}} < 0{,}50$ em trechos não-planos, sem jamais consultar o Bloco 3).
    * `L3_calibrated(i) = 1` se e somente se `l3_active_mask(i) != 0`.
 4. **Escala robusta e limiares calibrados (estritamente em `B1_cal` e `Bloco 2`, piso alinhado ao Marco 2):**
    * Escala por byte (em `B1_cal`):
@@ -264,8 +265,8 @@ typedef struct {
 2. **Fase B1 (`on_phase_b1`, após `D4`):**
    * Calcula $R_{\text{L3}}$ em C ($\mathcal{O}(1)$) sobre `l3_active_mask`.
    * **Anti-*Latch-Up* absoluto:** `R_L3 > tau_L3_soft` **nunca** dispara `BLOCK_D4` no 1º quadro.
-   * **Invariante de Quórum Bizantino (`valid_partners_count >= 2`):** tanto a sinalização de `SOFT_SUSPECT` (`SRC_R_L3`) / `suspect_masked` na Fase B1 quanto a confirmação `S2_L3_CROSSID` e o bloqueio `L3_CROSSID_GUARD_BLOCK` exigem **pelo menos `2` parceiros válidos concordantes** (`min_quorum_partners = 2`). Em um empate `1-contra-1` (`valid_partners_count == 1`), é informacionalmente impossível distinguir qual dos 2 nós mente — a divergência é contabilizada apenas em telemetria (`l3_quorum_suppressed`) sem mascarar nem derrubar parceiros saudáveis.
-   * **Guarda temporário com *gating* ao vivo e renovação deslizante:** se o ID possui guarda Cross-ID ativo (`ts_ns <= _id_l3_guard_until_ns[cid]`) **E** o quadro atual ainda viola `R_L3 > tau_L3_soft` com quórum (`valid_partners_count >= 2`), dispara **`BLOCK_D4`** (`reason = "L3_CROSSID_GUARD_BLOCK"`) renovando o TTL deslizante enquanto a violação ao vivo persistir. No primeiro quadro benigno coerente (`R_L3 <= tau_L3_soft`), o quadro passa imediatamente com **`ALLOW`** e limpa o guarda (autorrecuperação instantânea, zero *latch-up*).
+   * **Guarda de Suporte Mínimo de Parceiros (`valid_partners_count >= 2`, *Anti-Empate 1-contra-1*):** tanto a sinalização de `SOFT_SUSPECT` (`SRC_R_L3`) / `suspect_masked` na Fase B1 quanto a confirmação `S2_L3_CROSSID` e o bloqueio `L3_CROSSID_GUARD_BLOCK` exigem **pelo menos `2` parceiros válidos simultaneamente frescos** (`min_valid_partners = 2`). Em um empate `1-contra-1` (`valid_partners_count == 1`), a divergência é contabilizada apenas em telemetria (`l3_low_support_suppressed` / `S2_L3_INSUFFICIENT_SUPPORT`) sem mascarar nem derrubar parceiros saudáveis. *(Nota de escopo: trata-se de um requisito mínimo de disponibilidade de contexto para evitar inversão de culpa em empates `1-vs-1`, **não** de concordância/tolerância bizantina formal entre ECUs independentes.)*
+   * **Guarda temporário com *gating* ao vivo e escritor único estrito da Thread 2:** a tabela `_id_l3_guard_until_ns` (versionada por `_id_l3_guard_gen`) é escrita **exclusivamente pela Thread 2** (`advance_time`). Na Fase B1, a Thread 1 apenas lê o estado publicado; se o guarda está ativo **E** o quadro atual ainda viola `R_L3 > tau_L3_soft` com suporte mínimo (`valid_partners_count >= 2`), dispara **`BLOCK_D4`** (`reason = "L3_CROSSID_GUARD_BLOCK"`) enfileirando um evento `REFRESH` T1$\to$T2. No primeiro quadro benigno coerente (`R_L3 <= tau_L3_soft`), a Thread 1 suprime imediatamente o guarda em seu mapa privado `_t1_guard_healed_gen`, libera com **`ALLOW`** e envia um evento `HEAL` T1$\to$T2 (autorrecuperação instantânea, zero *latch-up*, sem mutar estado da Thread 2).
    * Caso contrário (`R_L3 > tau_L3_soft` sem guarda), encaminha como **`SOFT_SUSPECT`** com `src_mask |= SRC_R_L3`, anexando o `L3CausalSnapshot` imutável ao job da fila $Q_{\max}$.
 3. **Confirmação no Estágio 2 ortogonal e com janela adaptativa à cadência (evita sombreamento e expiração em IDs de `250 ms`!):**
    * O Estágio 2 executa `iForest_8B` + envelope + `AR8` **e, de forma ortogonal** (sempre que `SRC_R_L3` estiver ativo e não for `SRC_SHADOW_ADMIT`, mesmo quando o caminho estático/AR8 já tiver sinalizado `is_anom == 1` em outro byte não relacionado), executa o confirmador causal Cross-ID usando exclusivamente `L3CausalSnapshot`: se `l3_available == 1`, `valid_partners_count >= 2` e `r_l3_prefix > tau_l3_s2` (ou `r_l3_prefix > tau_l3_soft` sob confirmação `k_confirm = 2`), confirma `S2_L3_CROSSID` e contabiliza para o guarda Cross-ID sem jamais popular `Cache2_BLOCK_PREFIX` ou `Cache2_BLOCK_FULL` (`T5`).
@@ -337,7 +338,7 @@ Implementados em **`v2/test_marco3_contracts.py`** (integrado ao `v2/run_all_tes
 | **T8 *(Bloqueante)*** | `test_l3_stage2_uses_immutable_causal_snapshot` | **Requisito bloqueante de aprovação:** avançar `PerIdKVCache` com quadros futuros enquanto um job aguarda na fila $Q_{\max}$ **não** altera `pred_l3`, `r_l3_prefix` nem o veredito do Estágio 2 para aquele job (zero vazamento futuro). |
 | **T9** | `test_sim_phase_a_budget_and_d4_spillover` | No `sim_can_v2.py`, `a_out.exec_ns > code_budget_phase_a_ns` incrementa `deadline_misses_phase_a` e soma o excedente a `b1_out.exec_ns`, podendo disparar `deadline_misses_d4` se exceder `66 µs`. |
 | **T10** | `test_l3_cadence_adaptive_confirm_guard_and_zero_latchup` | Janela `confirm_window_l3` e guarda `TTL_L3_guard` atingem `k_confirm = 2` e bloqueiam `Plateau-Freeze` tanto em IDs rápidos (`12,5 ms`) quanto lentos (`250 ms`), inclusive sob flag estático concorrente (`S2_DOMAIN_VIOL_PREFIX` não sombreia L3 nem popula `BLOCK_PREFIX`), com liberação imediata (`ALLOW`) no 1º quadro benigno coerente (`0` Bus-Off após fim do ataque). |
-| **T11** | `test_t11_byzantine_quorum_prevents_1v1_blame_inversion` | Sob empate `1-contra-1` (`valid_partners_count == 1`), L3 não arma `suspect_masked` nem `L3_CROSSID_GUARD_BLOCK` (`l3_quorum_suppressed >= 1`, `S2_L3_NO_QUORUM`); valida também piso `TTL_L3_guard >= 100 ms` ($\ge 2\times$ `Bus-Off` `50 ms`). |
+| **T11** | `test_t11_min_partner_support_and_t2_sole_writer_guard` | Sob empate `1-contra-1` (`valid_partners_count == 1`), L3 não arma `suspect_masked` nem `L3_CROSSID_GUARD_BLOCK` (`l3_low_support_suppressed >= 5`, `S2_L3_INSUFFICIENT_SUPPORT`); valida piso `TTL_L3_guard >= 100 ms` ($\ge 2\times$ `Bus-Off` `50 ms`) e a invariante de escritor único da Thread 2 sobre `_id_l3_guard_until_ns` (`on_phase_b1` nunca muta diretamente o mapa). |
 
 ---
 

@@ -520,7 +520,7 @@ class Level3CrossIdC:
 
 
 def split_bloco1_three_way(train_trace: CanTrace) -> Tuple[CanTrace, CanTrace, CanTrace]:
-    """Chronologically partition Bloco 1 into disjoint `B1_fit (60%)`, `B1_select (20%)`, `B1_cal (20%)`."""
+    """Legacy 3-way split kept for compatibility; production L3 uses `split_bloco1_four_way`."""
     n = len(train_trace)
     i1 = int(n * 0.60)
     i2 = int(n * 0.80)
@@ -532,6 +532,79 @@ def split_bloco1_three_way(train_trace: CanTrace) -> Tuple[CanTrace, CanTrace, C
     return b1_fit, b1_sel, b1_cal
 
 
+def split_bloco1_four_way(
+    train_trace: CanTrace,
+) -> Tuple[CanTrace, CanTrace, CanTrace, CanTrace]:
+    """Chronologically partition Bloco 1 into 4 strictly disjoint slices (ZERO selection/gate reuse!):
+
+    - `B1_fit  (55%)`: model fitting, slot stats, initial partner graph
+    - `B1_es   (15%)`: early stopping, Ridge lambda selection, partner pruning & Pass-2 re-pruning
+    - `B1_gate (20%)`: TOUCHED STRICTLY ONCE on the frozen model for R^2, circular block-shift
+                       (>= 5.0 s), and global Benjamini-Hochberg FDR (q = 0.01) -> `l3_active_mask`
+    - `B1_cal  (10%)`: TOUCHED STRICTLY ONCE for `sigma_L3`, `tau_L3_soft`, `tau_L3_s2` (+ Bloco 2)
+    """
+    n = len(train_trace)
+    i1 = int(n * 0.55)
+    i2 = int(n * 0.70)
+    i3 = int(n * 0.90)
+    b1_fit = train_trace.slice(0, i1, "_b1_fit")
+    b1_es = train_trace.slice(i1, i2, "_b1_es")
+    b1_gate = train_trace.slice(i2, i3, "_b1_gate")
+    b1_cal = train_trace.slice(i3, n, "_b1_cal")
+    assert int(b1_fit.ts_ns[-1]) <= int(b1_es.ts_ns[0])
+    assert int(b1_es.ts_ns[-1]) <= int(b1_gate.ts_ns[0])
+    assert int(b1_gate.ts_ns[-1]) <= int(b1_cal.ts_ns[0])
+    return b1_fit, b1_es, b1_gate, b1_cal
+
+
+def circular_block_shift_test(
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    ts_ns: np.ndarray,
+    n_perm: int = 2000,
+    min_shift_s: float = 5.0,
+    seed: int = 42,
+) -> Tuple[float, float, float, bool]:
+    """Circular block-shift permutation test preserving temporal autocorrelation.
+
+    Uses exact DFT circular cross-correlation (`O(n log n)`) to evaluate `n_perm` circular shifts
+    in `[min_shift, n - min_shift)`.
+
+    Returns `(r2_obs, p_block, effective_min_shift_s, min_shift_satisfied)` where:
+      - `p_block = (1 + #{R2_perm >= R2_obs}) / (n_perm + 1)`
+      - `effective_min_shift_s = (min_shift * dt_med_ns) * 1e-9`
+      - `min_shift_satisfied = (shift_frames <= n // 4)` (True iff requested `min_shift_s` was NOT clamped!)
+    """
+    y = np.asarray(y_true, dtype=np.float64)
+    yp = np.asarray(y_pred, dtype=np.float64)
+    n = len(y)
+    if n < 20:
+        return -99.0, 1.0, 0.0, False
+    ss_tot = float(np.sum((y - y.mean()) ** 2))
+    if ss_tot < 1e-9:
+        return -99.0, 1.0, 0.0, False
+    r2_obs = 1.0 - float(np.sum((y - yp) ** 2)) / ss_tot
+
+    dt_med_ns = float(np.median(np.diff(ts_ns))) if len(ts_ns) > 1 else 20_000_000.0
+    dt_med_ns = max(dt_med_ns, 1_000_000.0)
+    shift_frames = max(1, int(round((min_shift_s * 1e9) / dt_med_ns)))
+    min_shift_satisfied = bool(shift_frames <= (n // 4))
+    min_shift = max(1, min(shift_frames, n // 4))
+    hi_shift = max(min_shift + 1, n - min_shift)
+    effective_min_shift_s = float(min_shift * dt_med_ns) * 1e-9
+
+    # Exact circular cross-correlation: cc[s] = dot(y, np.roll(yp, s))
+    # Since ||y||^2 and ||roll(yp, s)||^2 are shift-invariant, R2_perm >= R2_obs <=> cc[s] >= cc[0]
+    cc = np.fft.irfft(np.fft.rfft(y) * np.conj(np.fft.rfft(yp)), n=n)
+    obs_dot = float(np.dot(y, yp))
+
+    rng = np.random.default_rng(seed)
+    shifts = rng.integers(min_shift, hi_shift, size=n_perm)
+    ge_cnt = int(np.sum(cc[shifts] >= (obs_dot - 1e-9)))
+    p_val = float(1 + ge_cnt) / float(n_perm + 1)
+    return r2_obs, p_val, effective_min_shift_s, min_shift_satisfied
+
+
 def circular_block_shift_pvalue(
     y_true: np.ndarray,
     y_pred: np.ndarray,
@@ -540,36 +613,38 @@ def circular_block_shift_pvalue(
     min_shift_s: float = 5.0,
     seed: int = 42,
 ) -> Tuple[float, float]:
-    """Circular block-shift permutation test preserving temporal autocorrelation.
-
-    Returns `(r2_obs, p_block)` where `p_block = (1 + #{R2_perm >= R2_obs}) / (n_perm + 1)`.
-    """
-    y = np.asarray(y_true, dtype=np.float64)
-    yp = np.asarray(y_pred, dtype=np.float64)
-    n = len(y)
-    if n < 20:
-        return -99.0, 1.0
-    ss_tot = float(np.sum((y - y.mean()) ** 2))
-    if ss_tot < 1e-9:
-        return -99.0, 1.0
-    r2_obs = 1.0 - float(np.sum((y - yp) ** 2)) / ss_tot
-
-    dt_med_ns = float(np.median(np.diff(ts_ns))) if len(ts_ns) > 1 else 20_000_000.0
-    dt_med_ns = max(dt_med_ns, 1_000_000.0)
-    shift_frames = int(round((min_shift_s * 1e9) / dt_med_ns))
-    min_shift = max(1, min(shift_frames, n // 4))
-    hi_shift = max(min_shift + 1, n - min_shift)
-
-    rng = np.random.default_rng(seed)
-    shifts = rng.integers(min_shift, hi_shift, size=n_perm)
-    ge_cnt = 0
-    for sh in shifts:
-        yp_rot = np.roll(yp, int(sh))
-        r2_p = 1.0 - float(np.sum((y - yp_rot) ** 2)) / ss_tot
-        if r2_p >= r2_obs:
-            ge_cnt += 1
-    p_val = float(1 + ge_cnt) / float(n_perm + 1)
+    """Compatibility wrapper returning `(r2_obs, p_block)`."""
+    r2_obs, p_val, _eff_s, _ok = circular_block_shift_test(
+        y_true, y_pred, ts_ns, n_perm=n_perm, min_shift_s=min_shift_s, seed=seed
+    )
     return r2_obs, p_val
+
+
+def benjamini_hochberg_fdr(pvals: List[float], q: float = 0.01) -> Tuple[List[bool], List[float]]:
+    """Global Benjamini-Hochberg FDR control across all `m` tested hypotheses at level `q`.
+
+    Returns `(rejected_flags, q_values_adjusted)` preserving input order.
+    """
+    m = len(pvals)
+    if m == 0:
+        return [], []
+    order = np.argsort(np.asarray(pvals, dtype=np.float64))
+    p_sorted = np.asarray(pvals, dtype=np.float64)[order]
+    ranks = np.arange(1, m + 1, dtype=np.float64)
+    # Step-up adjusted q-values (monotone non-decreasing)
+    q_sorted = np.minimum.accumulate((p_sorted * float(m) / ranks)[::-1])[::-1]
+    q_sorted = np.clip(q_sorted, 0.0, 1.0)
+    passed = p_sorted <= (ranks / float(m)) * float(q)
+    max_k = int(np.max(np.flatnonzero(passed))) if np.any(passed) else -1
+    rej_sorted = np.zeros(m, dtype=bool)
+    if max_k >= 0:
+        rej_sorted[: max_k + 1] = True
+    rej_out = [False] * m
+    q_out = [1.0] * m
+    for pos, orig_idx in enumerate(order):
+        rej_out[int(orig_idx)] = bool(rej_sorted[pos])
+        q_out[int(orig_idx)] = float(q_sorted[pos])
+    return rej_out, q_out
 
 
 def _softplus(x: np.ndarray) -> np.ndarray:
@@ -601,7 +676,7 @@ class CrossIdContextData:
     candidate_targets: Dict[int, List[int]]   # slot -> list of active candidate prefix bytes [0..4]
     partner_slots: Dict[int, List[int]]       # target_slot -> list of <= 16 partner slots
     # Per-split causal tensors for each candidate target slot:
-    # split_key in {"fit", "select", "cal", "bloco2"} ->
+    # split_key in {"fit", "es", "gate", "cal", "bloco2"} ->
     #   slot -> dict(X=(N, K, 8), M=(N, K), A_ms=(N, K), Y=(N, 5), ts=(N,))
     tensors: Dict[str, Dict[int, Dict[str, np.ndarray]]] = field(default_factory=dict)
 
@@ -610,11 +685,11 @@ def build_cross_id_context(
     split: ChronoSplit,
     id_to_slot: Dict[int, int],
     max_partners: int = L3_MAX_PARTNERS,
-    min_id_frames_fit: int = 120,
+    min_id_frames_fit: int = 100,
     max_samples_per_target_split: int = 4000,
 ) -> CrossIdContextData:
-    """Build strictly causal partner graph and normalized tensors across B1_fit/select/cal/Bloco2."""
-    b1_fit, b1_sel, b1_cal = split_bloco1_three_way(split.train)
+    """Build strictly causal partner graph and normalized tensors across B1_fit/es/gate/cal/Bloco2."""
+    b1_fit, b1_es, b1_gate, b1_cal = split_bloco1_four_way(split.train)
     slot_to_id = {sl: cid for cid, sl in id_to_slot.items()}
 
     # 1. Compute per-slot normalization stats & T_max strictly on B1_fit
@@ -658,7 +733,7 @@ def build_cross_id_context(
                 continue
             sp_b = float(p[:, b].max() - p[:, b].min())
             sd_b = float(p[:, b].std())
-            if b < 5 and sp_b >= 10.0 and sd_b >= 2.0:
+            if b < 5 and sp_b >= 6.0 and sd_b >= 1.5:
                 t_bytes.append(b)
             if sd_b >= 1.0:
                 p_bytes.append(b)
@@ -677,7 +752,7 @@ def build_cross_id_context(
             slot_t_max_ns=slot_t_max_ns,
             candidate_targets={},
             partner_slots={},
-            tensors={"fit": {}, "select": {}, "cal": {}, "bloco2": {}},
+            tensors={"fit": {}, "es": {}, "gate": {}, "cal": {}, "bloco2": {}},
         )
 
     # 3. Rank partners strictly on B1_fit using causal ZOH snapshots
@@ -776,9 +851,9 @@ def build_cross_id_context(
     # Filter candidate_targets to those with >= 1 partner
     candidate_targets = {sl: bs for sl, bs in candidate_targets.items() if sl in partner_slots}
 
-    # 4. Stream chronologically through B1_fit -> B1_select -> B1_cal -> Bloco 2 building causal tensors
+    # 4. Stream chronologically through B1_fit -> B1_es -> B1_gate -> B1_cal -> Bloco 2 building causal tensors
     tensors: Dict[str, Dict[int, Dict[str, np.ndarray]]] = {
-        "fit": {}, "select": {}, "cal": {}, "bloco2": {}
+        "fit": {}, "es": {}, "gate": {}, "cal": {}, "bloco2": {}
     }
     if not candidate_targets:
         return CrossIdContextData(
@@ -799,7 +874,9 @@ def build_cross_id_context(
     partner_tmax = {sl: tmax_arr[arr] for sl, arr in partner_arrs.items()}
     cand_set = set(candidate_targets.keys())
 
-    for sp_key, tr in [("fit", b1_fit), ("select", b1_sel), ("cal", b1_cal), ("bloco2", split.cal)]:
+    for sp_key, tr in [
+        ("fit", b1_fit), ("es", b1_es), ("gate", b1_gate), ("cal", b1_cal), ("bloco2", split.cal)
+    ]:
         sp_counts = {sl: int(np.sum(tr.can_id == slot_to_id[sl])) for sl in candidate_targets}
         # Never subsample select/cal/bloco2 unless huge (> max_samples_per_target_split)
         cap = max_samples_per_target_split if sp_key == "fit" else max_samples_per_target_split * 2
@@ -847,14 +924,13 @@ def build_cross_id_context(
                     "ts": np.asarray(buf_T[sl], dtype=np.int64),
                 }
 
-    # 4b. Prune non-stationary / weak partners strictly on B1_select (individual partner Ridge R2 >= 0.50)
-    #     Eliminates drifting thermal/auxiliary signals (e.g., monotonically rising coolant temp)
-    #     from contaminating strong physical clusters — strictly zero touch to Bloco 3!
+    # 4b. Prune non-stationary / weak partners strictly on B1_es (individual partner Ridge R2 >= 0.50)
+    #     Leaves `B1_gate` completely untouched for independent final statistical validation!
     pruned_partners: Dict[int, List[int]] = {}
     for sl in sorted(candidate_targets.keys()):
         fd = tensors["fit"].get(sl)
-        sd = tensors["select"].get(sl)
-        if fd is None or sd is None or len(fd["Y"]) < 60 or len(sd["Y"]) < 30:
+        sd = tensors["es"].get(sl)
+        if fd is None or sd is None or len(fd["Y"]) < 60 or len(sd["Y"]) < 25:
             continue
         ps = partner_slots[sl]
         t_bytes = candidate_targets[sl]
@@ -875,12 +951,12 @@ def build_cross_id_context(
                 r2_p = 1.0 - float(np.sum((yt - pred_s[:, b].astype(np.float64)) ** 2)) / ss_tot
                 if r2_p > best_p_r2:
                     best_p_r2 = r2_p
-            if best_p_r2 >= 0.50:
+            if best_p_r2 >= 0.40:
                 keep_idx.append(p_i)
         if keep_idx:
             pruned_partners[sl] = [ps[i] for i in keep_idx]
             k_arr = np.asarray(keep_idx, dtype=np.int32)
-            for sp_key in ("fit", "select", "cal", "bloco2"):
+            for sp_key in ("fit", "es", "gate", "cal", "bloco2"):
                 d_sp = tensors[sp_key].get(sl)
                 if d_sp is None:
                     continue
@@ -913,95 +989,187 @@ def build_cross_id_context(
     )
 
 
-def _select_active_mask_and_calibrate(
+def _provisional_es_active_bytes(
     ctx: CrossIdContextData,
     slot: int,
-    pred_sel: np.ndarray,
-    pred_cal: np.ndarray,
-    pred_b2: Optional[np.ndarray],
+    pred_es: np.ndarray,
     r2_min: float = 0.70,
-    p_max: float = 0.01,
+) -> List[int]:
+    """Identify provisionally strong bytes STRICTLY on `B1_es` (for Pass-1 partner re-pruning only).
+
+    NEVER touches `B1_gate`, `B1_cal`, or `Bloco 2`!
+    """
+    es_d = ctx.tensors["es"].get(slot)
+    if es_d is None or len(es_d["Y"]) < 25:
+        return []
+    Y_es = es_d["Y"].astype(np.float64)
+    out: List[int] = []
+    for b in ctx.candidate_targets.get(slot, []):
+        yt = Y_es[:, b]
+        yp = pred_es[:, b].astype(np.float64)
+        span_es = float(yt.max() - yt.min())
+        if span_es < 10.0:
+            continue
+        ss_tot = float(np.sum((yt - yt.mean()) ** 2))
+        if ss_tot < 1e-6:
+            continue
+        r2_es = 1.0 - float(np.sum((yt - yp) ** 2)) / ss_tot
+        q99_es = float(np.quantile(np.abs(yt - yp), 0.99))
+        if r2_es >= r2_min and q99_es <= 0.35 * span_es:
+            out.append(b)
+    return out
+
+
+def _gate_and_calibrate_all_slots(
+    ctx: CrossIdContextData,
+    slot_preds: Dict[int, Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]],
+    r2_min: float = 0.70,
+    fdr_q: float = 0.01,
+    n_perm: int = 2000,
+    min_shift_s: float = 5.0,
     alpha_soft: float = 0.005,
     alpha_s2: float = 0.001,
     eps_res: float = 0.5,
-) -> Tuple[int, np.ndarray, float, float, Dict[str, Any]]:
-    """Gate `l3_active_mask` strictly on `B1_select` and calibrate thresholds strictly on `B1_cal` + `Bloco 2`."""
-    sel_d = ctx.tensors["select"].get(slot)
-    cal_d = ctx.tensors["cal"].get(slot)
-    if sel_d is None or cal_d is None or len(sel_d["Y"]) < 40 or len(cal_d["Y"]) < 30:
-        return 0, np.ones(5, dtype=np.float32), 3.0, 4.0, {"reason": "insufficient_samples"}
+) -> Dict[int, Tuple[int, np.ndarray, float, float, Dict[str, Any]]]:
+    """Held-out vehicle-wide statistical gate strictly on `B1_gate` + global BH-FDR (q=0.01),
+    followed by strictly independent threshold calibration on `B1_cal` + `Bloco 2`.
 
-    Y_sel = sel_d["Y"].astype(np.float64)
-    ts_sel = sel_d["ts"]
-    Y_cal = cal_d["Y"].astype(np.float64)
+    ZERO reuse of `B1_fit` or `B1_es`!
+    """
+    # Step A: Evaluate ALL candidate (slot, byte) hypotheses ONCE on `B1_gate`
+    hyp_keys: List[Tuple[int, int]] = []
+    hyp_pvals: List[float] = []
+    raw_diag: Dict[int, Dict[int, Dict[str, Any]]] = {}
 
-    b2_d = ctx.tensors["bloco2"].get(slot)
-    mask = 0
-    byte_diag: Dict[str, Any] = {}
-    for b in ctx.candidate_targets.get(slot, []):
-        yt = Y_sel[:, b]
-        yp = pred_sel[:, b].astype(np.float64)
-        span_sel = float(yt.max() - yt.min())
-        q99_sel = float(np.quantile(np.abs(yt - yp), 0.99))
-        r2_sel, p_blk = circular_block_shift_pvalue(yt, yp, ts_sel, n_perm=200, min_shift_s=5.0, seed=42)
-        # Stationarity check strictly on Bloco 2 (held-out benign calibration, zero Bloco 3 touch!):
-        # Rejects signals undergoing monotonic thermal/covariate drift between Bloco 1 and Bloco 2.
-        b2_ok = True
-        b2_q95 = 0.0
-        b2_r2 = 1.0
-        if b2_d is not None and pred_b2 is not None and len(b2_d["Y"]) >= 20:
-            yt2 = b2_d["Y"][:, b].astype(np.float64)
-            yp2 = pred_b2[:, b].astype(np.float64)
-            b2_q95 = float(np.quantile(np.abs(yt2 - yp2), 0.95))
-            if span_sel >= 10.0 and b2_q95 > 0.35 * span_sel:
-                b2_ok = False
-            ss_t2 = float(np.sum((yt2 - yt2.mean()) ** 2))
-            if float(yt2.max() - yt2.min()) >= 10.0 and ss_t2 > 1e-6:
-                b2_r2 = 1.0 - float(np.sum((yt2 - yp2) ** 2)) / ss_t2
-                if b2_r2 < 0.50:
+    for sl in sorted(slot_preds.keys()):
+        pred_gate, _pred_cal, pred_b2 = slot_preds[sl]
+        gate_d = ctx.tensors["gate"].get(sl)
+        cal_d = ctx.tensors["cal"].get(sl)
+        if gate_d is None or cal_d is None or len(gate_d["Y"]) < 30 or len(cal_d["Y"]) < 25:
+            raw_diag[sl] = {}
+            continue
+
+        Y_gate = gate_d["Y"].astype(np.float64)
+        ts_gate = gate_d["ts"]
+        b2_d = ctx.tensors["bloco2"].get(sl)
+        raw_diag[sl] = {}
+
+        for b in ctx.candidate_targets.get(sl, []):
+            yt = Y_gate[:, b]
+            yp = pred_gate[:, b].astype(np.float64)
+            span_g = float(yt.max() - yt.min())
+            q99_g = float(np.quantile(np.abs(yt - yp), 0.99))
+            r2_g, p_blk, eff_shift_s, shift_ok = circular_block_shift_test(
+                yt, yp, ts_gate, n_perm=n_perm, min_shift_s=min_shift_s, seed=42 + sl * 7 + b
+            )
+
+            # Stationarity check strictly on Bloco 2 (held-out benign calibration, zero Bloco 3 touch!)
+            b2_ok = True
+            b2_q95 = 0.0
+            b2_r2 = 1.0
+            if b2_d is not None and pred_b2 is not None and len(b2_d["Y"]) >= 20:
+                yt2 = b2_d["Y"][:, b].astype(np.float64)
+                yp2 = pred_b2[:, b].astype(np.float64)
+                b2_q95 = float(np.quantile(np.abs(yt2 - yp2), 0.95))
+                if span_g >= 10.0 and b2_q95 > 0.35 * span_g:
                     b2_ok = False
-        passed = (
-            (r2_sel >= r2_min)
-            and (p_blk < p_max)
-            and (span_sel >= 10.0)
-            and (q99_sel <= 0.35 * span_sel)
-            and b2_ok
-        )
-        byte_diag[f"D{b}"] = {
-            "r2_select": round(r2_sel, 4),
-            "p_block": round(p_blk, 4),
-            "span_select": round(span_sel, 1),
-            "q99_select": round(q99_sel, 2),
-            "b2_q95": round(b2_q95, 2),
-            "b2_r2": round(b2_r2, 4),
-            "active": bool(passed),
-        }
-        if passed:
-            mask |= 1 << b
+                ss_t2 = float(np.sum((yt2 - yt2.mean()) ** 2))
+                if float(yt2.max() - yt2.min()) >= 10.0 and ss_t2 > 1e-6:
+                    b2_r2 = 1.0 - float(np.sum((yt2 - yp2) ** 2)) / ss_t2
+                    if b2_r2 < 0.50:
+                        b2_ok = False
 
-    if mask == 0:
-        return 0, np.ones(5, dtype=np.float32), 2.0, 2.5, byte_diag
+            raw_diag[sl][b] = {
+                "r2_gate": round(r2_g, 4),
+                "p_block": round(p_blk, 6),
+                "n_perm": int(n_perm),
+                "effective_min_shift_s": round(eff_shift_s, 3),
+                "min_shift_s_satisfied": bool(shift_ok),
+                "span_gate": round(span_g, 1),
+                "q99_gate": round(q99_g, 2),
+                "b2_q95": round(b2_q95, 2),
+                "b2_r2": round(b2_r2, 4),
+                "_b2_ok": bool(b2_ok),
+                "_raw_r2": float(r2_g),
+                "_raw_span": float(span_g),
+                "_raw_q99": float(q99_g),
+                "_shift_ok": bool(shift_ok),
+            }
+            hyp_keys.append((sl, b))
+            hyp_pvals.append(float(p_blk))
 
-    # Independent calibration strictly on B1_cal (ZERO reuse of B1_select!)
-    abs_err_cal = np.abs(Y_cal - pred_cal.astype(np.float64))
-    sigma_l3 = _robust_sigma_l3(abs_err_cal)
+    # Step B: Global Benjamini-Hochberg FDR across ALL M tested (slot, byte) hypotheses
+    n_hyp = len(hyp_pvals)
+    bh_flags, bh_qvals = benjamini_hochberg_fdr(hyp_pvals, q=fdr_q)
+    bh_map = {k: (bh_flags[i], bh_qvals[i]) for i, k in enumerate(hyp_keys)}
 
-    active_idx = [b for b in range(5) if mask & (1 << b)]
-    r_cal = np.max(abs_err_cal[:, active_idx] / (sigma_l3[active_idx][None, :] + eps_res), axis=1)
-    q_soft_cal = float(np.quantile(r_cal, 1.0 - alpha_soft))
-    q_s2_cal = float(np.quantile(r_cal, 1.0 - alpha_s2))
+    # Step C: Finalize `l3_active_mask` and calibrate independently on `B1_cal` + `Bloco 2`
+    results: Dict[int, Tuple[int, np.ndarray, float, float, Dict[str, Any]]] = {}
+    for sl in sorted(slot_preds.keys()):
+        _pred_gate, pred_cal, pred_b2 = slot_preds[sl]
+        cal_d = ctx.tensors["cal"].get(sl)
+        b2_d = ctx.tensors["bloco2"].get(sl)
+        if not raw_diag.get(sl) or cal_d is None or len(cal_d["Y"]) < 25:
+            results[sl] = (0, np.ones(5, dtype=np.float32), 2.0, 2.5, {"reason": "insufficient_samples"})
+            continue
 
-    q_soft_b2 = 0.0
-    q_s2_b2 = 0.0
-    if b2_d is not None and pred_b2 is not None and len(b2_d["Y"]) >= 20:
-        abs_err_b2 = np.abs(b2_d["Y"].astype(np.float64) - pred_b2.astype(np.float64))
-        r_b2 = np.max(abs_err_b2[:, active_idx] / (sigma_l3[active_idx][None, :] + eps_res), axis=1)
-        q_soft_b2 = float(np.quantile(r_b2, 1.0 - alpha_soft))
-        q_s2_b2 = float(np.quantile(r_b2, 1.0 - alpha_s2))
+        mask = 0
+        byte_diag: Dict[str, Any] = {}
+        for b, d_b in sorted(raw_diag[sl].items()):
+            fdr_pass, fdr_q_adj = bh_map.get((sl, b), (False, 1.0))
+            passed = (
+                (d_b["_raw_r2"] >= r2_min)
+                and d_b["_shift_ok"]
+                and bool(fdr_pass)
+                and (d_b["_raw_span"] >= 10.0)
+                and (d_b["_raw_q99"] <= 0.35 * d_b["_raw_span"])
+                and d_b["_b2_ok"]
+            )
+            byte_diag[f"D{b}"] = {
+                "r2_gate": d_b["r2_gate"],
+                "p_block": d_b["p_block"],
+                "bh_fdr_q_adj": round(float(fdr_q_adj), 6),
+                "bh_fdr_pass": bool(fdr_pass),
+                "n_hypotheses_tested": int(n_hyp),
+                "n_perm": d_b["n_perm"],
+                "effective_min_shift_s": d_b["effective_min_shift_s"],
+                "min_shift_s_satisfied": d_b["min_shift_s_satisfied"],
+                "span_gate": d_b["span_gate"],
+                "q99_gate": d_b["q99_gate"],
+                "b2_q95": d_b["b2_q95"],
+                "b2_r2": d_b["b2_r2"],
+                "active": bool(passed),
+            }
+            if passed:
+                mask |= 1 << b
 
-    tau_soft = max(q_soft_cal, q_soft_b2, 2.0)
-    tau_s2 = max(q_s2_cal, q_s2_b2, tau_soft)
-    return mask, sigma_l3, float(tau_soft), float(tau_s2), byte_diag
+        if mask == 0:
+            results[sl] = (0, np.ones(5, dtype=np.float32), 2.0, 2.5, byte_diag)
+            continue
+
+        # Strictly independent threshold calibration on `B1_cal` + `Bloco 2` (ZERO `B1_gate` reuse!)
+        Y_cal = cal_d["Y"].astype(np.float64)
+        abs_err_cal = np.abs(Y_cal - pred_cal.astype(np.float64))
+        sigma_l3 = _robust_sigma_l3(abs_err_cal)
+
+        active_idx = [b for b in range(5) if mask & (1 << b)]
+        r_cal = np.max(abs_err_cal[:, active_idx] / (sigma_l3[active_idx][None, :] + eps_res), axis=1)
+        q_soft_cal = float(np.quantile(r_cal, 1.0 - alpha_soft))
+        q_s2_cal = float(np.quantile(r_cal, 1.0 - alpha_s2))
+
+        q_soft_b2 = 0.0
+        q_s2_b2 = 0.0
+        if b2_d is not None and pred_b2 is not None and len(b2_d["Y"]) >= 20:
+            abs_err_b2 = np.abs(b2_d["Y"].astype(np.float64) - pred_b2.astype(np.float64))
+            r_b2 = np.max(abs_err_b2[:, active_idx] / (sigma_l3[active_idx][None, :] + eps_res), axis=1)
+            q_soft_b2 = float(np.quantile(r_b2, 1.0 - alpha_soft))
+            q_s2_b2 = float(np.quantile(r_b2, 1.0 - alpha_s2))
+
+        tau_soft = max(q_soft_cal, q_soft_b2, 2.0)
+        tau_s2 = max(q_s2_cal, q_s2_b2, tau_soft)
+        results[sl] = (mask, sigma_l3, float(tau_soft), float(tau_s2), byte_diag)
+
+    return results
 
 
 # ==============================================================================
@@ -1035,28 +1203,27 @@ class FittedLevel3Artifacts:
 def _refine_ctx_for_active_bytes(
     ctx: CrossIdContextData,
     active_bytes_by_slot: Dict[int, List[int]],
-    r2_partner_min: float = 0.50,
+    r2_partner_min: float = 0.40,
 ) -> Optional[CrossIdContextData]:
-    """Re-prune stale partners strictly on `B1_fit -> B1_select` using surviving active bytes.
+    """Re-prune stale partners strictly on `B1_fit -> B1_es` using provisionally viable bytes.
 
-    Eliminates stale partners that only predicted a candidate byte later dropped by `B1_select`
-    (e.g., `0x3F9` on `0x0C9` after `0x0C9:D1` is dropped leaving only `0x0C9:D4`), while
-    preserving all candidate slots and `candidate_targets` so multi-task regularization of
-    `W_K`/`W_V` is unchanged and Pass 2 never overfits `B1_fit`.
-    Returns a refined `CrossIdContextData` ONLY if at least one slot actually dropped a partner.
+    Leaves `B1_gate` and `B1_cal` 100% untouched for independent final statistical validation.
+    Preserves all candidate slots and `candidate_targets` so multi-task regularization of
+    `W_K`/`W_V` is unchanged. Returns a refined `CrossIdContextData` ONLY if at least one slot
+    actually dropped a partner.
     """
     changed = False
     new_cands: Dict[int, List[int]] = {sl: list(bs) for sl, bs in ctx.candidate_targets.items()}
     new_partners: Dict[int, List[int]] = {sl: list(ps) for sl, ps in ctx.partner_slots.items()}
     new_tensors: Dict[str, Dict[int, Dict[str, np.ndarray]]] = {
-        sp_key: dict(ctx.tensors[sp_key]) for sp_key in ("fit", "select", "cal", "bloco2")
+        sp_key: dict(ctx.tensors[sp_key]) for sp_key in ("fit", "es", "gate", "cal", "bloco2")
     }
 
     for sl, act_bytes in sorted(active_bytes_by_slot.items()):
         if not act_bytes:
             continue
         fd = ctx.tensors["fit"].get(sl)
-        sd = ctx.tensors["select"].get(sl)
+        sd = ctx.tensors["es"].get(sl)
         ps = ctx.partner_slots.get(sl, [])
         if fd is None or sd is None or not ps:
             continue
@@ -1086,7 +1253,7 @@ def _refine_ctx_for_active_bytes(
         changed = True
         new_partners[sl] = [ps[i] for i in keep_idx]
         k_arr = np.asarray(keep_idx, dtype=np.int32)
-        for sp_key in ("fit", "select", "cal", "bloco2"):
+        for sp_key in ("fit", "es", "gate", "cal", "bloco2"):
             d_sp = ctx.tensors[sp_key].get(sl)
             if d_sp is None:
                 continue
@@ -1124,37 +1291,36 @@ def fit_level3_linear(
     eps_res: float = 0.5,
     _refine_pass: bool = True,
 ) -> FittedLevel3Artifacts:
-    """Fit and calibrate `L3_LINEAR` strictly on `B1_fit -> B1_select -> B1_cal -> Bloco 2`."""
+    """Fit `L3_LINEAR` on `B1_fit -> B1_es`, gate ONCE on `B1_gate` (BH-FDR q=0.01), calibrate on `B1_cal + Bloco 2`."""
     if ctx is None:
         ctx = build_cross_id_context(split, id_to_slot)
 
-    cal_records: List[Tuple[int, List[int], np.ndarray, np.ndarray, int, np.ndarray, float, float]] = []
-    sel_report: Dict[str, Any] = {}
     lambdas = (0.1, 1.0, 10.0, 100.0, 1000.0)
+    fitted_linear: Dict[int, Tuple[List[int], np.ndarray, np.ndarray]] = {}
+    es_active_map: Dict[int, List[int]] = {}
 
     for sl in sorted(ctx.candidate_targets.keys()):
         fit_d = ctx.tensors["fit"].get(sl)
-        sel_d = ctx.tensors["select"].get(sl)
+        es_d = ctx.tensors["es"].get(sl)
+        gate_d = ctx.tensors["gate"].get(sl)
         cal_d = ctx.tensors["cal"].get(sl)
-        b2_d = ctx.tensors["bloco2"].get(sl)
-        if fit_d is None or sel_d is None or cal_d is None or len(fit_d["Y"]) < 60:
+        if (
+            fit_d is None or es_d is None or gate_d is None or cal_d is None
+            or len(fit_d["Y"]) < 60 or len(es_d["Y"]) < 25
+        ):
             continue
 
         ps = ctx.partner_slots[sl]
         K = len(ps)
         X_fit = fit_d["X"].reshape(len(fit_d["Y"]), K * 8)
         Y_fit = fit_d["Y"]
-        X_sel = sel_d["X"].reshape(len(sel_d["Y"]), K * 8)
-        Y_sel = sel_d["Y"]
-        X_cal = cal_d["X"].reshape(len(cal_d["Y"]), K * 8)
-        X_b2 = b2_d["X"].reshape(len(b2_d["Y"]), K * 8) if b2_d is not None else None
+        X_es = es_d["X"].reshape(len(es_d["Y"]), K * 8)
+        Y_es = es_d["Y"]
 
-        # Per-output-byte lambda selection strictly on B1_select
+        # Per-output-byte lambda selection strictly on B1_es (ZERO touch to B1_gate!)
         W_full = np.zeros((L3_OUT_DIM, L3_MAX_PARTNERS * 8), dtype=np.float32)
         b_full = np.zeros(L3_OUT_DIM, dtype=np.float32)
-        pred_sel = np.zeros((len(Y_sel), L3_OUT_DIM), dtype=np.float32)
-        pred_cal = np.zeros((len(X_cal), L3_OUT_DIM), dtype=np.float32)
-        pred_b2 = np.zeros((len(X_b2), L3_OUT_DIM), dtype=np.float32) if X_b2 is not None else None
+        pred_es = np.zeros((len(Y_es), L3_OUT_DIM), dtype=np.float32)
 
         cand_models = [_fit_ridge_matrix(X_fit, Y_fit, lam) for lam in lambdas]
         for b in range(L3_OUT_DIM):
@@ -1162,8 +1328,8 @@ def fit_level3_linear(
             best_w = None
             best_b = 0.0
             for W_c, b_c in cand_models:
-                pr = X_sel @ W_c[b] + b_c[b]
-                mse = float(np.mean((Y_sel[:, b] - pr) ** 2))
+                pr = X_es @ W_c[b] + b_c[b]
+                mse = float(np.mean((Y_es[:, b] - pr) ** 2))
                 if mse < best_mse:
                     best_mse = mse
                     best_w = W_c[b]
@@ -1171,18 +1337,45 @@ def fit_level3_linear(
             assert best_w is not None
             W_full[b, : K * 8] = best_w
             b_full[b] = best_b
-            pred_sel[:, b] = X_sel @ best_w + best_b
-            pred_cal[:, b] = X_cal @ best_w + best_b
-            if X_b2 is not None and pred_b2 is not None:
-                pred_b2[:, b] = X_b2 @ best_w + best_b
+            pred_es[:, b] = X_es @ best_w + best_b
 
-        mask, sigma_l3, tau_soft, tau_s2, bdiag = _select_active_mask_and_calibrate(
-            ctx, sl, pred_sel, pred_cal, pred_b2, eps_res=eps_res
+        fitted_linear[sl] = (ps, W_full, b_full)
+        prov_b = _provisional_es_active_bytes(ctx, sl, pred_es)
+        if prov_b:
+            es_active_map[sl] = prov_b
+
+    # Pass 1 -> Pass 2 partner re-pruning strictly on `B1_fit -> B1_es` (BEFORE ever touching `B1_gate`!)
+    if _refine_pass and es_active_map:
+        ctx_ref = _refine_ctx_for_active_bytes(ctx, es_active_map)
+        if ctx_ref is not None:
+            return fit_level3_linear(split, id_to_slot, ctx=ctx_ref, eps_res=eps_res, _refine_pass=False)
+
+    # Evaluate final frozen model ONCE on held-out `B1_gate` (+ `B1_cal`, `Bloco 2`)
+    slot_preds: Dict[int, Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]] = {}
+    for sl, (ps, W_full, b_full) in fitted_linear.items():
+        K = len(ps)
+        W_k = W_full[:, : K * 8]
+        gate_d = ctx.tensors["gate"][sl]
+        cal_d = ctx.tensors["cal"][sl]
+        b2_d = ctx.tensors["bloco2"].get(sl)
+        pred_gate = gate_d["X"].reshape(len(gate_d["Y"]), K * 8) @ W_k.T + b_full[None, :]
+        pred_cal = cal_d["X"].reshape(len(cal_d["Y"]), K * 8) @ W_k.T + b_full[None, :]
+        pred_b2 = (
+            b2_d["X"].reshape(len(b2_d["Y"]), K * 8) @ W_k.T + b_full[None, :]
+            if b2_d is not None and len(b2_d["Y"]) > 0
+            else None
         )
+        slot_preds[sl] = (pred_gate.astype(np.float32), pred_cal.astype(np.float32), pred_b2.astype(np.float32) if pred_b2 is not None else None)
+
+    gated = _gate_and_calibrate_all_slots(ctx, slot_preds, eps_res=eps_res)
+    cal_records: List[Tuple[int, List[int], np.ndarray, np.ndarray, int, np.ndarray, float, float]] = []
+    sel_report: Dict[str, Any] = {}
+    for sl, (ps, W_full, b_full) in sorted(fitted_linear.items()):
+        mask, sigma_l3, tau_soft, tau_s2, bdiag = gated[sl]
         cid_hex = f"0x{ctx.slot_to_id[sl]:03X}"
         sel_report[cid_hex] = {
             "slot": sl,
-            "num_partners": K,
+            "num_partners": len(ps),
             "l3_active_mask": mask,
             "tau_l3_soft": round(tau_soft, 3),
             "tau_l3_s2": round(tau_s2, 3),
@@ -1190,12 +1383,6 @@ def fit_level3_linear(
         }
         if mask != 0:
             cal_records.append((sl, ps, W_full, b_full, mask, sigma_l3, tau_soft, tau_s2))
-
-    if _refine_pass and cal_records:
-        act_map = {sl: [b for b in range(5) if mask & (1 << b)] for sl, _ps, _W, _b, mask, _sg, _ts, _t2 in cal_records}
-        ctx_ref = _refine_ctx_for_active_bytes(ctx, act_map)
-        if ctx_ref is not None:
-            return fit_level3_linear(split, id_to_slot, ctx=ctx_ref, eps_res=eps_res, _refine_pass=False)
 
     eng = Level3CrossIdC(
         variant=L3_VAR_LINEAR,
@@ -1292,12 +1479,14 @@ def fit_level3_attn(
 
     rng = np.random.default_rng(seed)
 
-    # Identify trainable slots present in fit, select, and cal
+    # Identify trainable slots present in fit, es, gate, and cal
     train_slots = [
         sl for sl in sorted(ctx.candidate_targets.keys())
-        if sl in ctx.tensors["fit"] and sl in ctx.tensors["select"] and sl in ctx.tensors["cal"]
+        if sl in ctx.tensors["fit"] and sl in ctx.tensors["es"]
+        and sl in ctx.tensors["gate"] and sl in ctx.tensors["cal"]
         and len(ctx.tensors["fit"][sl]["Y"]) >= 60
-        and len(ctx.tensors["select"][sl]["Y"]) >= 40
+        and len(ctx.tensors["es"][sl]["Y"]) >= 25
+        and len(ctx.tensors["gate"][sl]["Y"]) >= 30
     ]
 
     if not train_slots:
@@ -1377,10 +1566,10 @@ def fit_level3_attn(
         sl: {k: np.zeros_like(v) for k, v in params[sl].items()} for sl in train_slots
     }
 
-    def _eval_select_loss() -> float:
+    def _eval_es_loss() -> float:
         tot = 0.0
         for sl in train_slots:
-            sd = ctx.tensors["select"][sl]
+            sd = ctx.tensors["es"][sl]
             ps = params[sl]
             yh, _ = _attn_forward_batch(
                 sd["X"].astype(np.float64), sd["M"], sd["A_ms"].astype(np.float64),
@@ -1392,7 +1581,7 @@ def fit_level3_attn(
             tot += float(np.mean(np.sum((err ** 2) * bm[None, :], axis=1) / n_b))
         return tot / float(len(train_slots))
 
-    best_sel_loss = _eval_select_loss()
+    best_sel_loss = _eval_es_loss()
     best_state = {
         "W_K": W_K.copy(),
         "b_K": b_K.copy(),
@@ -1520,7 +1709,7 @@ def fit_level3_attn(
             v_bK = beta2 * v_bK + (1.0 - beta2) * (g_bK * g_bK)
             b_K -= lr * (m_bK / bc1) / (np.sqrt(v_bK / bc2) + adam_eps)
 
-        sel_loss = _eval_select_loss()
+        sel_loss = _eval_es_loss()
         if sel_loss < best_sel_loss - 1e-5:
             best_sel_loss = sel_loss
             best_state = {
@@ -1534,24 +1723,45 @@ def fit_level3_attn(
             if bad_epochs >= patience:
                 break
 
-    # Restore best B1_select checkpoint
+    # Restore best B1_es early-stopping checkpoint
     W_K_best = best_state["W_K"].astype(np.float32)
     b_K_best = best_state["b_K"].astype(np.float32)
     params_best = best_state["params"]
 
-    # 3. Select `l3_active_mask` strictly on B1_select and calibrate strictly on B1_cal + Bloco 2
-    cal_records = []
-    sel_report: Dict[str, Any] = {}
-    saved_per_slot: Dict[int, Dict[str, Any]] = {}
+    # Pass 1 -> Pass 2 partner re-pruning strictly on `B1_fit -> B1_es` (BEFORE ever touching `B1_gate`!)
+    if _refine_pass:
+        es_active_map: Dict[int, List[int]] = {}
+        for sl in train_slots:
+            ps = params_best[sl]
+            es_d = ctx.tensors["es"][sl]
+            pred_es, _ = _attn_forward_batch(
+                es_d["X"].astype(np.float64), es_d["M"], es_d["A_ms"].astype(np.float64),
+                W_K_best.astype(np.float64), b_K_best.astype(np.float64),
+                ps["q"], ps["a_bias"], ps["gamma_raw"], ps["theta_gate"], ps["W_V"], ps["b_V"],
+            )
+            prov_b = _provisional_es_active_bytes(ctx, sl, pred_es)
+            if prov_b:
+                es_active_map[sl] = prov_b
+        if es_active_map:
+            ctx_ref = _refine_ctx_for_active_bytes(ctx, es_active_map)
+            if ctx_ref is not None:
+                return fit_level3_attn(
+                    split, id_to_slot, ctx=ctx_ref, eps_res=eps_res, seed=seed,
+                    lr=lr, l2_reg=l2_reg, batch_size=batch_size, max_epochs=max_epochs,
+                    patience=patience, p_drop=p_drop, _refine_pass=False,
+                )
 
+    # 3. Evaluate final frozen model STRICTLY ONCE on held-out `B1_gate` (+ global BH-FDR q=0.01)
+    #    and calibrate thresholds independently on `B1_cal` + `Bloco 2`
+    slot_preds: Dict[int, Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]] = {}
     for sl in train_slots:
         ps = params_best[sl]
-        sel_d = ctx.tensors["select"][sl]
+        gate_d = ctx.tensors["gate"][sl]
         cal_d = ctx.tensors["cal"][sl]
         b2_d = ctx.tensors["bloco2"].get(sl)
 
-        pred_sel, _ = _attn_forward_batch(
-            sel_d["X"].astype(np.float64), sel_d["M"], sel_d["A_ms"].astype(np.float64),
+        pred_gate, _ = _attn_forward_batch(
+            gate_d["X"].astype(np.float64), gate_d["M"], gate_d["A_ms"].astype(np.float64),
             W_K_best.astype(np.float64), b_K_best.astype(np.float64),
             ps["q"], ps["a_bias"], ps["gamma_raw"], ps["theta_gate"], ps["W_V"], ps["b_V"],
         )
@@ -1567,10 +1777,16 @@ def fit_level3_attn(
                 W_K_best.astype(np.float64), b_K_best.astype(np.float64),
                 ps["q"], ps["a_bias"], ps["gamma_raw"], ps["theta_gate"], ps["W_V"], ps["b_V"],
             )
+        slot_preds[sl] = (pred_gate, pred_cal, pred_b2)
 
-        mask, sigma_l3, tau_soft, tau_s2, bdiag = _select_active_mask_and_calibrate(
-            ctx, sl, pred_sel, pred_cal, pred_b2, eps_res=eps_res
-        )
+    gated = _gate_and_calibrate_all_slots(ctx, slot_preds, eps_res=eps_res)
+    cal_records = []
+    sel_report: Dict[str, Any] = {}
+    saved_per_slot: Dict[int, Dict[str, Any]] = {}
+
+    for sl in train_slots:
+        ps = params_best[sl]
+        mask, sigma_l3, tau_soft, tau_s2, bdiag = gated[sl]
         K = len(ctx.partner_slots[sl])
         cid_hex = f"0x{ctx.slot_to_id[sl]:03X}"
         sel_report[cid_hex] = {
@@ -1601,16 +1817,6 @@ def fit_level3_attn(
             }
             saved_per_slot[sl] = rec
             cal_records.append((sl, rec))
-
-    if _refine_pass and cal_records:
-        act_map = {sl: [b for b in range(5) if rec["mask"] & (1 << b)] for sl, rec in cal_records}
-        ctx_ref = _refine_ctx_for_active_bytes(ctx, act_map)
-        if ctx_ref is not None:
-            return fit_level3_attn(
-                split, id_to_slot, ctx=ctx_ref, eps_res=eps_res, seed=seed,
-                lr=lr, l2_reg=l2_reg, batch_size=batch_size, max_epochs=max_epochs,
-                patience=patience, p_drop=p_drop, _refine_pass=False,
-            )
 
     eng = Level3CrossIdC(
         variant=L3_VAR_ATTN,

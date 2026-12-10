@@ -61,8 +61,11 @@ from level3_cross_id import (
     L3_ZONE_SAFE,
     L3_ZONE_SOFT,
     Level3CrossIdC,
+    benjamini_hochberg_fdr,
     circular_block_shift_pvalue,
+    circular_block_shift_test,
     numpy_eval_phase_a_reference,
+    split_bloco1_four_way,
     split_bloco1_three_way,
 )
 from level3_policy import (
@@ -329,15 +332,35 @@ class TestMarco3Contracts(unittest.TestCase):
         pred_lc = np.array([rl_c.pred_l3[b] for b in range(5)], dtype=np.float32)
         self.assertLess(float(np.max(np.abs(pred_lc - pred_lnp))), 1e-4)
 
-        # Also validate circular block-shift permutation test & 3-way split sanity
-        b1_fit, b1_sel, b1_cal = split_bloco1_three_way(_make_synthetic_coupled_split(200, 50, 50).train)
-        self.assertLessEqual(int(b1_fit.ts_ns[-1]), int(b1_sel.ts_ns[0]))
-        self.assertLessEqual(int(b1_sel.ts_ns[-1]), int(b1_cal.ts_ns[0]))
-        t_line = np.arange(300, dtype=np.int64) * 20_000_000
-        y_sig = 80.0 + 40.0 * np.sin(np.linspace(0, 6 * np.pi, 300))
-        r2_o, p_o = circular_block_shift_pvalue(y_sig, y_sig + 0.5, t_line, n_perm=100, min_shift_s=1.0, seed=42)
+        # Validate 4-way Bloco 1 split (ZERO reuse between B1_es and B1_gate!), circular block-shift
+        # effective_min_shift_s auditing, and global Benjamini-Hochberg FDR control
+        b1_fit, b1_es, b1_gate, b1_cal = split_bloco1_four_way(_make_synthetic_coupled_split(400, 50, 50).train)
+        self.assertLessEqual(int(b1_fit.ts_ns[-1]), int(b1_es.ts_ns[0]))
+        self.assertLessEqual(int(b1_es.ts_ns[-1]), int(b1_gate.ts_ns[0]))
+        self.assertLessEqual(int(b1_gate.ts_ns[-1]), int(b1_cal.ts_ns[0]))
+
+        t_line = np.arange(1500, dtype=np.int64) * 20_000_000  # 30s at 50 Hz -> n//4 = 7.5s >= 5.0s
+        y_sig = 80.0 + 40.0 * np.sin(np.linspace(0, 8 * np.pi, 1500))
+        r2_o, p_o, eff_s, shift_ok = circular_block_shift_test(
+            y_sig, y_sig + 0.5, t_line, n_perm=1000, min_shift_s=5.0, seed=42
+        )
         self.assertGreater(r2_o, 0.99)
-        self.assertLess(p_o, 0.02)
+        self.assertLess(p_o, 0.002)
+        self.assertGreaterEqual(eff_s, 5.0)
+        self.assertTrue(shift_ok)
+
+        # Short trace (4s total) MUST flag min_shift_satisfied == False for min_shift_s=5.0!
+        _r2_s, _p_s, eff_short, ok_short = circular_block_shift_test(
+            y_sig[:200], y_sig[:200] + 0.5, t_line[:200], n_perm=200, min_shift_s=5.0, seed=42
+        )
+        self.assertFalse(ok_short)
+        self.assertLess(eff_short, 5.0)
+
+        # Global BH-FDR at q=0.01 must accept true signals and reject marginal/null p-values
+        flags, q_adj = benjamini_hochberg_fdr([0.0005, 0.0005, 0.008, 0.25, 0.80], q=0.01)
+        self.assertEqual(flags, [True, True, False, False, False])
+        self.assertLess(q_adj[0], 0.01)
+        self.assertGreater(q_adj[2], 0.01)
 
     def test_t5_l3_never_populates_block_prefix_or_block_full(self) -> None:
         """T5: uint16_t IPS_SRC_R_L3 forbidden in C11 & Python; S2_L3_CROSSID never enters BLOCK_*."""
@@ -680,9 +703,9 @@ class TestMarco3Contracts(unittest.TestCase):
         self.assertEqual(pol_orth.block_prefix_hits, 0, "SRC_R_L3 must NEVER admit into Cache2_BLOCK_PREFIX!")
         self.assertEqual(m_orth.benign_ecu_bus_off_events, 0)
 
-    def test_t11_byzantine_quorum_prevents_1v1_blame_inversion(self) -> None:
-        """T11: Under 1-vs-1 tie (`valid_partners_count == 1`), L3 MUST NOT arm suspect_masked or guard;
-        also verifies `TTL_L3_guard >= 100 ms` (>= 2x CAN 2.0A 50 ms Bus-Off recovery cooldown)."""
+    def test_t11_min_partner_support_and_t2_sole_writer_guard(self) -> None:
+        """T11: Minimum Partner Support (`valid_partners_count >= 2`) suppresses 1-vs-1 ties;
+        verifies `TTL_L3_guard >= 100 ms` AND strict Thread-2 sole-writer on `_id_l3_guard_until_ns`."""
         sp = _make_synthetic_coupled_split(n_train=400, n_cal=100, n_test=100)
         art_l1 = fit_and_calibrate_level0_level1(sp, id_mode=L1_MODE_OPEN_PNP, alpha_hard_total=0.0001)
         art_l1.tau_l0_hard_q8 = 0
@@ -693,7 +716,7 @@ class TestMarco3Contracts(unittest.TestCase):
         caches = IpsCachesC11(128, 64, 64, 64, 64)
         pol = Level3CrossIdPolicy(
             art_l1, s2_xid, None, l3_eng, caches,
-            m3_cfg=Marco3Config(k_confirm_l3=2, min_quorum_partners=2),
+            m3_cfg=Marco3Config(k_confirm_l3=2, min_valid_partners=2),
         )
         pol.override_s2_fn = lambda cid, p8, ts_ns, g_eff: (0, 0.25, "S2_BASE_OK")
 
@@ -716,14 +739,38 @@ class TestMarco3Contracts(unittest.TestCase):
             self.assertNotEqual(b1.reason, "L3_CROSSID_GUARD_BLOCK")
             pol.advance_time(tk + 500_000)
 
-        # 1-vs-1 tie MUST be suppressed by Byzantine Quorum (never confirm, never block!)
-        self.assertGreaterEqual(pol.l3_quorum_suppressed, 5)
+        # 1-vs-1 tie MUST be suppressed by minimum partner support (never confirm, never block!)
+        self.assertGreaterEqual(pol.l3_low_support_suppressed, 5)
         self.assertEqual(pol.l3_s2_confirmations, 0)
         self.assertEqual(pol.l3_guard_blocks, 0)
-        # Stage 2 direct check also rejects 1-partner snapshot as S2_L3_NO_QUORUM
-        an, _sc, rsn = s2_xid.eval_l3_snapshot_only(0x100, pol._cur_l3_snap, min_quorum_partners=2)
+        # Stage 2 direct check also rejects 1-partner snapshot as S2_L3_INSUFFICIENT_SUPPORT
+        an, _sc, rsn = s2_xid.eval_l3_snapshot_only(0x100, pol._cur_l3_snap, min_valid_partners=2)
         self.assertEqual(an, 0)
-        self.assertEqual(rsn, "S2_L3_NO_QUORUM")
+        self.assertEqual(rsn, "S2_L3_INSUFFICIENT_SUPPORT")
+
+        # Strict Thread-2 sole-writer invariant on `_id_l3_guard_until_ns`:
+        # Thread 1 (`on_phase_b1`) MUST NEVER mutate `_id_l3_guard_until_ns` directly!
+        t_g = t0 + 100_000_000
+        l3_eng.t2_commit_kv(its[0x101], 100, t_g - 500_000, p120, clear_suspect=True)
+        l3_eng.t2_commit_kv(its[0x102], 101, t_g - 500_000, p120, clear_suspect=True)
+        pol._id_l3_guard_gen[0x100] = 1
+        pol._id_l3_guard_until_ns[0x100] = t_g + 100_000_000
+        snap_before = dict(pol._id_l3_guard_until_ns)
+        # 1) Guard block emits T1->T2 REFRESH event without mutating `_id_l3_guard_until_ns` in T1
+        pol.on_phase_a(PhaseAInfo(frame_seq=102, ts_ns=t_g + 10_000_000, can_id=0x100))
+        b_blk = pol.on_phase_b1(PhaseB1Info(frame_seq=102, ts_ns=t_g + 10_000_000, can_id=0x100, prefix_5=p40[:5]))
+        self.assertEqual(b_blk.reason, "L3_CROSSID_GUARD_BLOCK")
+        self.assertEqual(pol._id_l3_guard_until_ns, snap_before)
+        pol.advance_time(t_g + 10_500_000)  # Thread 2 drains REFRESH event
+        self.assertGreater(pol._id_l3_guard_until_ns[0x100], snap_before[0x100])
+        # 2) Coherent benign frame self-heals immediately in T1 without mutating `_id_l3_guard_until_ns`
+        snap_pre_heal = dict(pol._id_l3_guard_until_ns)
+        pol.on_phase_a(PhaseAInfo(frame_seq=103, ts_ns=t_g + 22_000_000, can_id=0x100))
+        b_ok = pol.on_phase_b1(PhaseB1Info(frame_seq=103, ts_ns=t_g + 22_000_000, can_id=0x100, prefix_5=p120[:5]))
+        self.assertEqual(b_ok.decision, Decision.ALLOW)
+        self.assertEqual(pol._id_l3_guard_until_ns, snap_pre_heal)  # T1 did NOT pop directly!
+        pol.advance_time(t_g + 22_500_000)  # Thread 2 drains HEAL event
+        self.assertNotIn(0x100, pol._id_l3_guard_until_ns)
 
 
 if __name__ == "__main__":

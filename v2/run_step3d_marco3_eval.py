@@ -5,7 +5,7 @@ Implements Sections 5 & 7 of `docs/marco3_spec.md`:
   Evaluates the complete paired ablation ladder strictly on identical chronological traces,
   identical injected attack episodes, identical `SimConfigV2`, and deterministic seeds:
     1. `Marco2_AR4_i16_k2` : Audited Marco 2 winner (`L0 + L1 + Caches + AR4_i16 + TempS2`, k=2)
-    2. `L3_ATTN`           : Variant A (`PerIdKVCache` + Softmax + Age Decay + Byzantine Quorum >= 2)
+    2. `L3_ATTN`           : Variant A (`PerIdKVCache` + Softmax + Age Decay + Min Partner Support >= 2)
     3. `L3_ATTN_FIFO16`    : Controlled ablation sharing identically trained `L3_ATTN` weights on FIFO-16
     4. `L3_LINEAR`         : Variant B (Cross-ID Sparse Ridge with zero/mean imputation)
 
@@ -123,6 +123,47 @@ def paired_bootstrap_ci_pp(
     lo, hi = np.quantile(means, [0.025, 0.975])
     return {
         "n_episodes": int(n),
+        "mean_pp": round(mean_v, 3),
+        "ci95_low_pp": round(float(lo), 3),
+        "ci95_high_pp": round(float(hi), 3),
+    }
+
+
+def hierarchical_bootstrap_ci_pp(
+    scenario_ep_diffs: List[List[float]], n_boot: int = 2000, seed: int = 42
+) -> Dict[str, Any]:
+    """Two-stage hierarchical paired bootstrap 95% CI (scenarios -> episodes within scenario).
+
+    Accounts for intra-scenario clustering when episodes share a target ID / vehicle trace.
+    Each replicate resamples `S` scenarios with replacement and, inside each drawn scenario,
+    resamples its episodes with replacement, taking the equal-scenario mean (in p.p.).
+    """
+    valid_scs = [np.asarray(ep_l, dtype=np.float64) * 100.0 for ep_l in scenario_ep_diffs if len(ep_l) > 0]
+    S = len(valid_scs)
+    if S == 0:
+        return {"n_scenarios": 0, "mean_pp": 0.0, "ci95_low_pp": 0.0, "ci95_high_pp": 0.0}
+    sc_means = [float(np.mean(a)) for a in valid_scs]
+    mean_v = float(np.mean(sc_means))
+    if S == 1:
+        return {
+            "n_scenarios": 1,
+            "mean_pp": round(mean_v, 3),
+            "ci95_low_pp": round(mean_v, 3),
+            "ci95_high_pp": round(mean_v, 3),
+        }
+    rng = np.random.default_rng(seed)
+    boot_vals = np.empty(n_boot, dtype=np.float64)
+    for b in range(n_boot):
+        drawn_scs = rng.integers(0, S, size=S)
+        acc = 0.0
+        for sc_idx in drawn_scs:
+            arr = valid_scs[int(sc_idx)]
+            ep_idx = rng.integers(0, len(arr), size=len(arr))
+            acc += float(np.mean(arr[ep_idx]))
+        boot_vals[b] = acc / float(S)
+    lo, hi = np.quantile(boot_vals, [0.025, 0.975])
+    return {
+        "n_scenarios": int(S),
         "mean_pp": round(mean_v, 3),
         "ci95_low_pp": round(float(lo), 3),
         "ci95_high_pp": round(float(hi), 3),
@@ -424,7 +465,7 @@ def _run_one_policy(
             m2_cfg=m2_cfg,
             m3_cfg=Marco3Config(
                 k_confirm_l3=2,
-                min_quorum_partners=2,
+                min_valid_partners=2,
                 enable_l3_guard=True,
                 enable_blame_isolation=True,
             ),
@@ -623,6 +664,10 @@ def main() -> None:
         "OpelAstra": {p: [] for p in all_policies[1:]},
         "RenaultClio": {p: [] for p in all_policies[1:]},
     }
+    pooled_ep_diffs_by_sc: Dict[str, Dict[str, List[List[float]]]] = {
+        "OpelAstra": {p: [] for p in all_policies[1:]},
+        "RenaultClio": {p: [] for p in all_policies[1:]},
+    }
     pooled_sc_means: Dict[str, Dict[str, List[float]]] = {
         "OpelAstra": {p: [] for p in all_policies},
         "RenaultClio": {p: [] for p in all_policies},
@@ -674,6 +719,7 @@ def main() -> None:
             ep_diffs = [float(var_eps.get(k, 0.0)) - float(base_eps[k]) for k in ep_keys]
             if is_primary_escape:
                 pooled_ep_diffs[veh][pname].extend(ep_diffs)
+                pooled_ep_diffs_by_sc[veh][pname].append(list(ep_diffs))
                 pooled_sc_means[veh][pname].append(float(vr["overall_attack_prevention_rate"]))
             paired_vs_m2[pname] = {
                 "delta_overall_prev_pp": round(
@@ -787,13 +833,14 @@ def main() -> None:
             veh_d["variants"][pname] = {
                 "mean_scenario_prev_pct": round(100.0 * float(np.mean(pooled_sc_means[veh][pname])), 2),
                 "pooled_episode_delta_prev_ci95_pp": paired_bootstrap_ci_pp(pooled_ep_diffs[veh][pname]),
+                "hierarchical_scenario_delta_prev_ci95_pp": hierarchical_bootstrap_ci_pp(
+                    pooled_ep_diffs_by_sc[veh][pname]
+                ),
             }
         pooled_summary[veh] = veh_d
 
-    # Check Section 7.2 Gate criteria per variant
+    # Check ALL Section 7.2 Gate criteria programmatically (including M1/M2 non-regression controls!)
     gate_by_variant: Dict[str, Any] = {}
-    oa_ben_m2 = cross_id_results["OpelAstra_benign_only"]["runs"]["Marco2_AR4_i16_k2"]
-    rc_ben_m2 = cross_id_results["RenaultClio_benign_only"]["runs"]["Marco2_AR4_i16_k2"]
     for pname in all_policies[1:]:
         oa_p99 = family_reports["OpelAstra"]["measured_c_latency_ns"][f"{pname}_phase_a"]["p99_ns"]
         rc_p99 = family_reports["RenaultClio"]["measured_c_latency_ns"][f"{pname}_phase_a"]["p99_ns"]
@@ -801,34 +848,69 @@ def main() -> None:
         rc_ram = family_reports["RenaultClio"]["l3_memory_bytes"][pname]["c11_total_bytes"]
         oa_disr_d = cross_id_results["OpelAstra_benign_only"]["paired_vs_marco2"][pname]["delta_disr1st_pp"]
         rc_disr_d = cross_id_results["RenaultClio_benign_only"]["paired_vs_marco2"][pname]["delta_disr1st_pp"]
-        oa_dprev = pooled_summary["OpelAstra"]["variants"][pname]["pooled_episode_delta_prev_ci95_pp"]["mean_pp"]
-        rc_dprev = pooled_summary["RenaultClio"]["variants"][pname]["pooled_episode_delta_prev_ci95_pp"]["mean_pp"]
+        oa_ci = pooled_summary["OpelAstra"]["variants"][pname]["pooled_episode_delta_prev_ci95_pp"]
+        rc_ci = pooled_summary["RenaultClio"]["variants"][pname]["pooled_episode_delta_prev_ci95_pp"]
+        oa_hci = pooled_summary["OpelAstra"]["variants"][pname]["hierarchical_scenario_delta_prev_ci95_pp"]
+        rc_hci = pooled_summary["RenaultClio"]["variants"][pname]["hierarchical_scenario_delta_prev_ci95_pp"]
+        oa_dprev = oa_ci["mean_pp"]
+        rc_dprev = rc_ci["mean_pp"]
         sp_cal = family_reports["Speedometer"]["l3_calibrated_counts"][pname]
         fz_cal = family_reports["CarHacking_Fuzzing"]["l3_calibrated_counts"][pname]
+
+        # Programmatic check of M1/M2 attack-preservation non-regression controls (Section 7.2)
+        ctrl_checked = 0
+        ctrl_worst_delta_pp = 0.0
+        for _cname, cdict in control_results.items():
+            if pname not in cdict["runs"] or "Marco2_AR4_i16_k2" not in cdict["runs"]:
+                continue
+            r_m2 = cdict["runs"]["Marco2_AR4_i16_k2"]
+            r_v = cdict["runs"][pname]
+            if int(r_m2["total_attack_frames"]) > 0:
+                ctrl_checked += 1
+                dp = 100.0 * (r_v["overall_attack_prevention_rate"] - r_m2["overall_attack_prevention_rate"])
+                if dp < ctrl_worst_delta_pp:
+                    ctrl_worst_delta_pp = dp
+        controls_preserved_ok = bool(ctrl_checked > 0 and ctrl_worst_delta_pp >= -0.5)
 
         rt_ok = (max_phase_a_miss == 0 and max_d4_miss == 0 and max_d7_miss == 0
                  and oa_p99 < 60_000 and rc_p99 < 60_000
                  and oa_ram < 250_000 and rc_ram < 250_000)
         avail_ok = (oa_disr_d <= 0.15 and rc_disr_d <= 0.15 and sp_cal == 0 and fz_cal == 0)
-        gain_50_both = (oa_dprev >= 50.0 and rc_dprev >= 50.0)
+        gain_50_point = (oa_dprev >= 50.0 and rc_dprev >= 50.0)
+        ci95_pos_both = (oa_ci["ci95_low_pp"] > 0.0 and rc_ci["ci95_low_pp"] > 0.0)
+        ci95_ge_50_both = (oa_ci["ci95_low_pp"] >= 50.0 and rc_ci["ci95_low_pp"] >= 50.0)
         gate_by_variant[pname] = {
             "rt_c_ok": bool(rt_ok),
             "phase_a_p99_ns_max_veh": int(max(oa_p99, rc_p99)),
             "l3_ram_bytes_max_veh": int(max(oa_ram, rc_ram)),
             "availability_non_regression_ok": bool(avail_ok),
+            "non_regression_controls_checked": int(ctrl_checked),
+            "non_regression_controls_worst_delta_prev_pp": round(float(ctrl_worst_delta_pp), 4),
+            "non_regression_controls_ok": bool(controls_preserved_ok),
             "delta_disr1st_opel_pp": oa_disr_d,
             "delta_disr1st_clio_pp": rc_disr_d,
             "speedometer_l3_cal": sp_cal,
             "fuzzing_l3_cal": fz_cal,
             "pooled_delta_prev_opel_pp": oa_dprev,
             "pooled_delta_prev_clio_pp": rc_dprev,
-            "gain_ge_50pp_both_vehicles": bool(gain_50_both),
-            "passes_strict_gate": bool(rt_ok and avail_ok and gain_50_both),
+            "pooled_ci95_low_opel_pp": oa_ci["ci95_low_pp"],
+            "pooled_ci95_low_clio_pp": rc_ci["ci95_low_pp"],
+            "hierarchical_ci95_opel_pp": [oa_hci["ci95_low_pp"], oa_hci["ci95_high_pp"]],
+            "hierarchical_ci95_clio_pp": [rc_hci["ci95_low_pp"], rc_hci["ci95_high_pp"]],
+            "gain_ge_50pp_both_vehicles_point_estimate": bool(gain_50_point),
+            "gain_gt_0pp_both_vehicles_ci95": bool(ci95_pos_both),
+            "gain_ge_50pp_both_vehicles_ci95_lower": bool(ci95_ge_50_both),
+            "passes_strict_gate": bool(rt_ok and avail_ok and controls_preserved_ok and gain_50_point),
         }
 
+    total_runs = (
+        sum(len(v["runs"]) + len(v.get("multi_ecu8", {})) for v in cross_id_results.values())
+        + sum(len(v["runs"]) + len(v.get("multi_ecu8", {})) for v in control_results.values())
+    )
     out = {
         "generated_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "total_elapsed_s": round(time.monotonic() - t_all, 2),
+        "total_simulation_runs": int(total_runs),
         "protocol_spec": "docs/marco3_spec.md",
         "realtime_deadlines": {
             "max_deadline_misses_phase_a": max_phase_a_miss,
@@ -853,10 +935,12 @@ def main() -> None:
         print(f"  {veh} ({ps['n_primary_escape_scenarios']} scenarios | Marco2 floor={ps['marco2_mean_prev_pct']:.1f}%):")
         for pname, vd in ps["variants"].items():
             ci = vd["pooled_episode_delta_prev_ci95_pp"]
+            hci = vd["hierarchical_scenario_delta_prev_ci95_pp"]
             print(
                 f"    {pname:17s}: mean_prev={vd['mean_scenario_prev_pct']:5.1f}% | "
                 f"DeltaPrev_ep={ci['mean_pp']:+6.2f} p.p. "
-                f"(95% CI [{ci['ci95_low_pp']:+6.2f}, {ci['ci95_high_pp']:+6.2f}], n={ci['n_episodes']} eps)"
+                f"(ep-CI95 [{ci['ci95_low_pp']:+6.2f}, {ci['ci95_high_pp']:+6.2f}], n={ci['n_episodes']} eps | "
+                f"hier-CI95 [{hci['ci95_low_pp']:+6.2f}, {hci['ci95_high_pp']:+6.2f}], S={hci['n_scenarios']} sc)"
             )
 
     print("\n=== GATE VERDICT BY VARIANT (SECTION 7.2) ===")
@@ -864,12 +948,13 @@ def main() -> None:
         print(
             f"  {pname:17s}: RT={gv['rt_c_ok']} | Avail={gv['availability_non_regression_ok']} "
             f"(OA {gv['delta_disr1st_opel_pp']:+.4f}pp, RC {gv['delta_disr1st_clio_pp']:+.4f}pp) | "
-            f"Gain>=50pp={gv['gain_ge_50pp_both_vehicles']} "
+            f"Ctrls={gv['non_regression_controls_ok']} ({gv['non_regression_controls_checked']}, worst {gv['non_regression_controls_worst_delta_prev_pp']:+.2f}pp) | "
+            f"Pt>=50pp={gv['gain_ge_50pp_both_vehicles_point_estimate']} "
             f"(OA {gv['pooled_delta_prev_opel_pp']:+.1f}pp, RC {gv['pooled_delta_prev_clio_pp']:+.1f}pp) | "
             f"STRICT_GATE={gv['passes_strict_gate']}"
         )
 
-    print(f"\nSaved Phase 3 Marco 3 evaluation JSON to: {out_path} ({out['total_elapsed_s']:.1f}s)")
+    print(f"\nSaved Phase 3 Marco 3 evaluation JSON ({total_runs} runs) to: {out_path} ({out['total_elapsed_s']:.1f}s)")
 
 
 if __name__ == "__main__":

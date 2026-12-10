@@ -107,17 +107,19 @@ class Stage2CrossIdHybrid:
         self,
         can_id: int,
         l3_snapshot: Optional[ImmutableL3Snapshot],
-        min_quorum_partners: int = 2,
+        min_valid_partners: int = 2,
     ) -> Tuple[int, float, str]:
         """Evaluate Cross-ID contradiction strictly from immutable `l3_snapshot` (zero KV access!).
 
-        Enforces Byzantine Quorum (`valid_partners_count >= min_quorum_partners`, default 2)
-        so a 1-vs-1 tie between two nodes can NEVER falsely blame or Bus-Off a healthy partner.
+        Enforces Minimum Partner Support (`valid_partners_count >= min_valid_partners`, default 2)
+        so a 1-vs-1 tie between two nodes cannot falsely blame or Bus-Off a healthy partner.
+        Note: this is a minimum context-support requirement (anti-1v1 tie guard), NOT formal
+        Byzantine agreement across independent ECUs.
         """
         if l3_snapshot is None or not l3_snapshot.l3_available:
             return 0, 0.20, "S2_L3_UNAVAIL"
-        if int(l3_snapshot.valid_partners_count) < int(min_quorum_partners):
-            return 0, 0.20, "S2_L3_NO_QUORUM"
+        if int(l3_snapshot.valid_partners_count) < int(min_valid_partners):
+            return 0, 0.20, "S2_L3_INSUFFICIENT_SUPPORT"
         tau_soft = self.tau_l3_soft_by_cid.get(int(can_id))
         tau_s2 = self.tau_l3_s2_by_cid.get(int(can_id))
         if tau_soft is None or tau_s2 is None:
@@ -172,7 +174,7 @@ class Marco3Config:
     """Policy parameters for Level 3 Cross-ID integrated with Marco 2 (`AR4_i16_k2`)."""
 
     k_confirm_l3: int = 2
-    min_quorum_partners: int = 2                 # Byzantine quorum: >=2 independent witnesses required
+    min_valid_partners: int = 2                  # Minimum partner support (>=2 valid partners; anti-1v1 tie guard)
     t1_local_suspect_window_ns: int = 2_000_000  # 2 ms T1->T2 micro-window
     enable_l3_guard: bool = True
     enable_blame_isolation: bool = True
@@ -230,13 +232,17 @@ class Level3CrossIdPolicy(Marco2IntegratedPolicy):
         self._exec_l3_a_sampler = exec_l3_phase_a_sampler
         self._exec_l3_b1_sampler = exec_l3_phase_b1_sampler
 
-        # Thread-1 private Phase A result and current snapshot
+        # Thread-1 private Phase A result, snapshot, and local self-heal generation map
+        # (Thread 1 NEVER mutates Thread-2-owned `_id_l3_guard_until_ns`!)
         self._cur_l3_a: Optional[L3PhaseAResultC] = None
         self._cur_l3_snap: Optional[ImmutableL3Snapshot] = None
+        self._t1_guard_healed_gen: Dict[int, int] = {}
+        self._t1_to_t2_guard_events: List[Tuple[str, int, int, int]] = []  # (kind, cid, ts_ns, gen)
 
-        # Thread-2 private cadence-adaptive confirmation & Cross-ID guard tables
+        # Thread-2 SOLE-WRITER cadence-adaptive confirmation & Cross-ID guard tables
         self._id_l3_confirm: Dict[int, Tuple[int, int]] = {}
         self._id_l3_guard_until_ns: Dict[int, int] = {}
+        self._id_l3_guard_gen: Dict[int, int] = {}
         self._s2_l3_snapshots: Dict[Tuple[int, int], Optional[ImmutableL3Snapshot]] = {}
         self._t2_pending_suspect_by_slot: Dict[int, int] = {}
 
@@ -245,7 +251,7 @@ class Level3CrossIdPolicy(Marco2IntegratedPolicy):
         self.l3_phase_a_available = 0
         self.l3_valid_zero_fallbacks = 0
         self.l3_soft_triggers = 0
-        self.l3_quorum_suppressed = 0
+        self.l3_low_support_suppressed = 0
         self.l3_guard_blocks = 0
         self.l3_guard_self_heals = 0
         self.l3_s2_confirmations = 0
@@ -310,6 +316,27 @@ class Level3CrossIdPolicy(Marco2IntegratedPolicy):
                 self.l3_kv_late_skips += 1
         self.stage2.commit_live_benign(cid, ts_ns, p8, seq=seq)
 
+    def _drain_t1_guard_events_t2(self) -> None:
+        """Sole writer (Thread 2): apply queued T1->T2 self-heal & sliding-TTL refresh events."""
+        if not self._t1_to_t2_guard_events:
+            return
+        events = self._t1_to_t2_guard_events
+        self._t1_to_t2_guard_events = []
+        for kind, cid, ev_ts_ns, ev_gen in events:
+            cur_gen = self._id_l3_guard_gen.get(cid, 0)
+            if ev_gen != cur_gen:
+                continue  # Stale event from an older guard generation
+            if kind == "HEAL":
+                self._id_l3_guard_until_ns.pop(cid, None)
+                sl = self.l1.id_to_slot.get(cid, -1)
+                if sl >= 0 and self._t2_pending_suspect_by_slot.get(sl, 0) <= 0:
+                    self.l3.t2_set_suspect_mask(sl, False)
+            elif kind == "REFRESH":
+                if cid in self._id_l3_guard_until_ns:
+                    new_until = ev_ts_ns + self._guard_ttl_l3_ns(cid)
+                    if new_until > self._id_l3_guard_until_ns[cid]:
+                        self._id_l3_guard_until_ns[cid] = new_until
+
     def _clear_expired_guards_t2(self, sim_t_ns: int) -> None:
         """Sole writer (Thread 2): expire elapsed Cross-ID guards and clear suspect_masked."""
         if not self._id_l3_guard_until_ns:
@@ -322,6 +349,7 @@ class Level3CrossIdPolicy(Marco2IntegratedPolicy):
                 self.l3.t2_set_suspect_mask(sl, False)
 
     def advance_time(self, sim_t_ns: int) -> None:
+        self._drain_t1_guard_events_t2()
         self._clear_expired_guards_t2(sim_t_ns)
 
         while self._s2_heap and self._s2_heap[0][0] <= sim_t_ns:
@@ -358,7 +386,7 @@ class Level3CrossIdPolicy(Marco2IntegratedPolicy):
             l3_confirmed = False
             if (not from_shadow) and bool(src_mask & SRC_R_L3):
                 l3_anom, l3_sc, l3_rsn = self.stage2_xid.eval_l3_snapshot_only(
-                    cid, snap, min_quorum_partners=self.m3_cfg.min_quorum_partners
+                    cid, snap, min_valid_partners=self.m3_cfg.min_valid_partners
                 )
                 if l3_anom == 1 and l3_sc <= self.ccfg.tau_block_cache_s2:
                     l3_confirmed = True
@@ -430,12 +458,14 @@ class Level3CrossIdPolicy(Marco2IntegratedPolicy):
 
                 # STRICT CONTRACT T5: L3 confirmation NEVER populates Cache2_BLOCK_PREFIX
                 # or Cache2_BLOCK_FULL — it arms ONLY the cadence-adaptive per-ID guard!
+                # Thread 2 sole writer increments guard generation so Thread 1 sees the new guard cleanly.
                 if l3_confirmed and self.m3_cfg.enable_l3_guard:
                     win_ns = self._confirm_window_l3_ns(cid)
                     id_cnt = self._bump_confirm_adaptive(self._id_l3_confirm, cid, done_t, win_ns)
                     if id_cnt >= self.m3_cfg.k_confirm_l3:
                         self.l3_s2_confirmations += 1
                         ttl_ns = self._guard_ttl_l3_ns(cid)
+                        self._id_l3_guard_gen[cid] = self._id_l3_guard_gen.get(cid, 0) + 1
                         self._id_l3_guard_until_ns[cid] = done_t + ttl_ns
                         if sl >= 0 and self.m3_cfg.enable_blame_isolation:
                             self.l3.t2_set_suspect_mask(sl, True)
@@ -638,40 +668,46 @@ class Level3CrossIdPolicy(Marco2IntegratedPolicy):
                                 break
 
         # 4b. Level 3 O(1) Cross-ID residual check (BEFORE Cache2_ALLOW!)
-        #     Enforces Byzantine Quorum (`valid_partners_count >= min_quorum_partners`, default 2)
-        #     so a 1-vs-1 tie can NEVER arm suspect_masked or L3_CROSSID_GUARD_BLOCK on a healthy ECU!
+        #     Enforces Minimum Partner Support (`valid_partners_count >= min_valid_partners`, default 2)
+        #     so a 1-vs-1 tie never arms suspect_masked or L3_CROSSID_GUARD_BLOCK on a healthy ECU.
+        #     Thread 1 strictly READS Thread-2-owned `_id_l3_guard_until_ns` (ZERO direct writes!).
         z_l3 = L1_ZONE_SAFE
         used_l3_b1 = False
+        cur_guard_until = self._id_l3_guard_until_ns.get(cid, -1)
+        cur_guard_gen = self._id_l3_guard_gen.get(cid, 0)
+        guard_locally_healed = (cur_guard_gen > 0 and self._t1_guard_healed_gen.get(cid, 0) == cur_guard_gen)
         if self._cur_l3_a is not None and self._cur_l3_a.l3_available and ra.slot >= 0:
             used_l3_b1 = True
             rb3 = self.l3.eval_phase_b1(ra.slot, cid, seq_t, p5, self._cur_l3_a)
             self._cur_l3_snap = ImmutableL3Snapshot.from_c(rb3.snapshot)
-            has_quorum = int(rb3.valid_partners_count) >= int(self.m3_cfg.min_quorum_partners)
+            has_support = int(rb3.valid_partners_count) >= int(self.m3_cfg.min_valid_partners)
             if rb3.l3_zone >= L3_ZONE_SOFT:
-                if has_quorum:
+                if has_support:
                     z_l3 = L1_ZONE_SOFT
                     self._cur_src_mask |= SRC_R_L3
                     self.l3_soft_triggers += 1
                 else:
-                    # 1-vs-1 tie without quorum: log telemetry only, never blame/block!
-                    self.l3_quorum_suppressed += 1
+                    # 1-vs-1 tie with insufficient partner support: telemetry only, never blame/block!
+                    self.l3_low_support_suppressed += 1
             else:
-                # Instant self-healing: clear any active L3 guard on the first coherent frame!
-                if cid in self._id_l3_guard_until_ns:
-                    self._id_l3_guard_until_ns.pop(cid, None)
+                # Instant self-healing without mutating Thread-2 state: suppress locally in T1
+                # and emit an asynchronous T1->T2 HEAL event for Thread 2 sole-writer cleanup!
+                if cur_guard_until >= 0 and not guard_locally_healed:
+                    self._t1_guard_healed_gen[cid] = cur_guard_gen
+                    self._t1_to_t2_guard_events.append(("HEAL", cid, now, cur_guard_gen))
+                    guard_locally_healed = True
                     self.l3_guard_self_heals += 1
                 if self.m3_cfg.enable_blame_isolation:
                     self.l3.t1_set_local_suspect(ra.slot, 0)
 
         l3_b1_ns = self._sample_l3_b1_ns() if used_l3_b1 else 0
 
-        # Active Cross-ID temporary guard (strictly live-gated by R_L3 > tau_L3_soft!)
+        # Active Cross-ID temporary guard (strictly live-gated by R_L3 > tau_L3_soft; T1 read-only!)
         if z_l3 == L1_ZONE_SOFT and self.m3_cfg.enable_l3_guard:
-            guard_until = self._id_l3_guard_until_ns.get(cid, -1)
-            if now <= guard_until:
+            if (not guard_locally_healed) and now <= cur_guard_until:
                 self.l3_guard_blocks += 1
-                # Sliding TTL refresh while live R_L3 remains violated (instant self-heal when R_L3 <= tau!)
-                self._id_l3_guard_until_ns[cid] = now + self._guard_ttl_l3_ns(cid)
+                # Request Thread-2 sliding TTL refresh via T1->T2 event queue (no T1 write!)
+                self._t1_to_t2_guard_events.append(("REFRESH", cid, now, cur_guard_gen))
                 if ra.slot >= 0 and self.m3_cfg.enable_blame_isolation:
                     self.l3.t1_set_local_suspect(ra.slot, now + self.m3_cfg.t1_local_suspect_window_ns)
                 return PhaseOutcome(
@@ -817,7 +853,7 @@ class Level3CrossIdPolicy(Marco2IntegratedPolicy):
                 "l3_phase_a_available": self.l3_phase_a_available,
                 "l3_valid_zero_fallbacks": self.l3_valid_zero_fallbacks,
                 "l3_soft_triggers": self.l3_soft_triggers,
-                "l3_quorum_suppressed": self.l3_quorum_suppressed,
+                "l3_low_support_suppressed": self.l3_low_support_suppressed,
                 "l3_guard_blocks": self.l3_guard_blocks,
                 "l3_guard_self_heals": self.l3_guard_self_heals,
                 "l3_s2_confirmations": self.l3_s2_confirmations,
