@@ -11,12 +11,12 @@
 Para fundamentar a extensão do projeto (`v2.0`) com rastreabilidade acadêmica, conduzimos uma **revisão bibliográfica estruturada de escopo (*scoping review* exploratória)** combinando **consultas reproduzíveis na base OpenAlex** (via `literature-search-openalex` CLI) e **verificação complementar via busca web e editoras** (para validação de autoria, *preprints* e metadados recentes). Não reivindicamos aqui uma revisão sistemática exaustiva no padrão PRISMA multi-bases.
 
 ### 1.1 Estratégias de Busca Executadas
-1. **Bola de Neve Direta (*Forward Citation Snowballing*):** Recuperação integral de todos os trabalhos que citam o artigo-semente (`cites:W4205625641`), totalizando **71 registros indexados** (2022–2026).
-2. **Rastreamento dos Autores Originais:** Consulta às publicações pós-2021 de P. F. de Araujo-Filho (`A5006927598`) e D. R. de S. Campelo (`A5078125093`) para verificar se houve continuação direta da arquitetura de IPS ativo pré-EOF em CAN 2.0 pelo grupo original.
+1. **Bola de Neve Direta (*Forward Citation Snowballing*):** Recuperação integral de todos os trabalhos que citam o artigo-semente (`filter=cites:W4205625641`, `per-page=100`), totalizando **71 registros indexados** (2022–2026) na data da coleta (`2026-12-09`).
+2. **Rastreamento dos Autores Originais:** Consulta às publicações pós-2021 de P. F. de Araujo-Filho (`filter=authorships.author.id:A5006927598,publication_year:>2021`) e D. R. de S. Campelo (`filter=authorships.author.id:A5078125093,publication_year:>2021`) para verificar se houve continuação direta da arquitetura de IPS ativo pré-EOF em CAN 2.0 pelo grupo original.
 3. **Busca Direcionada em Título e Resumo (2022–2026):**
-   * *Query A (CAN IPS):* `"intrusion prevention" AND ("CAN bus" OR "Controller Area Network" OR "in-vehicle")`, `publication_year > 2021` $\rightarrow$ 17 registros diretos.
-   * *Query B (Error Frame / Bus-Off Defense):* `("error frame" OR "active error" OR "bus-off") AND ("Controller Area Network" OR "CAN bus") AND (intrusion OR prevention OR defense OR mitigation)`, `publication_year > 2021` $\rightarrow$ 19 registros diretos.
-4. **Verificação Direta por DOI** de trabalhos temporais/correlacionais levantados em discussão prévia (`DriveShield`, `Koltai et al.`).
+   * *Query A (CAN IPS):* `search="intrusion prevention" AND ("CAN bus" OR "Controller Area Network" OR "in-vehicle")`, `filter=publication_year:>2021` $\rightarrow$ 17 registros diretos.
+   * *Query B (Error Frame / Bus-Off Defense):* `search=("error frame" OR "active error" OR "bus-off") AND ("Controller Area Network" OR "CAN bus") AND (intrusion OR prevention OR defense OR mitigation)`, `filter=publication_year:>2021` $\rightarrow$ 19 registros diretos.
+4. **Verificação Direta por DOI e Consolidação:** Verificação direta de trabalhos temporais/correlacionais levantados em discussão prévia (`DriveShield`, `Koltai et al.`), deduplicação e seleção qualitativa dos **30 trabalhos listados integralmente na Seção 6**.
 
 ### 1.2 Critérios de Inclusão, Exclusão e Limitações de Cobertura
 * **Incluídos:** Artigos publicados entre **2022 e 2026** em periódicos/conferências revisados por pares (IEEE, ACM, Springer, Elsevier, MDPI, SBC/JBCS) abordando: (i) IPS ativo/em linha para CAN; (ii) aceleração em hardware/controlador embarcado com restrições de tempo real; (iii) controle de risco de falsos positivos/disrupção e mitigação de *Bus-Off*; (iv) detecção temporal/furtiva em CAN; ou (v) *surveys* e estudos metodológicos sobre datasets e implantação real em CAN.
@@ -106,9 +106,9 @@ Os avanços contra ataques que preservam valores individualmente válidos (o foc
 
 ---
 
-## 5. Posicionamento Científico e Oportunidade na Interseção da Literatura
+## 5. Posicionamento Científico e Oportunidade na Interseção do Levantamento
 
-Em vez de reivindicar lacunas absolutas isoladas — dado que cada subproblema já possui avanços importantes em vertentes específicas (ASIC/FPGA em linha, IDSs temporais pós-recepção ou controle de risco em janelas de software) —, o levantamento de 2022–2026 mostra que a contribuição defensável da `v2.0` reside exatamente na **interseção simultânea de quatro propriedades que permanecem desconectadas na literatura examinada**:
+Em vez de reivindicar lacunas absolutas ou provar ausência universal em toda a literatura — o que exigiria uma revisão sistemática multi-bases completa —, o conjunto de 30 estudos examinados neste levantamento exploratório (2022–2026) sugere que a contribuição mais defensável da `v2.0` reside na **interseção simultânea de quatro propriedades que aparecem dissociadas nos trabalhos analisados**:
 
 1. **Restrição Física de IPS Ativo Pré-EOF sem Modificar ECUs Existentes:**
    Entre os trabalhos analisados que efetivamente interrompem o quadro malicioso antes do `EOF`, a maioria recorre a **controladores customizados em ASIC/FPGA** com modelos supervisionados (Lee 2025, Jang 2026) ou a **intervenções físicas/protocolares** nas ECUs (`CANTXSec`, `MichiCAN`, 6º tipo de erro ISO 11898, `Bitrate Hopping`). Soluções econômicas em MCU padrão, como Liu *et al.* (2025, `STM32F407`), validam apenas na *receive mailbox* pós-EOF (`64 µs` após o quadro completo, exigindo firmware em cada ECU receptora). Permanece pouco explorado o espaço de um **nó IPS autônomo de baixo custo**, acoplado ao barramento sem DBC proprietário e sem alterar as ECUs originais (exigindo apenas interface de captura/atuação em nível de bit, como PIO/MCU/CPLD, para superar a limitação pós-EOF de controladores SPI como o `MCP2515`).
