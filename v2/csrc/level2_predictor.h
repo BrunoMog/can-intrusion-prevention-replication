@@ -84,7 +84,9 @@ typedef struct {
     float   sigma_res[L2_OUT_DIM]; /* Per-byte residual scale from Bloco 1 */
     float   tau_l2_soft;           /* Calibrated on Bloco 2 (anti-latch-up: routes to SOFT only!) */
     uint8_t trained;               /* 1 if ID has trained Level 2 weights */
-    uint8_t _pad[3];
+    uint8_t active_mask;           /* Bitmask of predictable non-mux/non-noisy bytes (D0..D7) */
+    uint8_t wrap_mask;             /* Bitmask of modulo-256 wrapping smooth bytes (D0..D7) */
+    uint8_t _pad;
 } L2IdCalParams;
 
 typedef struct {
@@ -128,6 +130,13 @@ void level2_set_id_cal(
     int32_t       slot,
     const float   sigma_res[5],
     float         tau_l2_soft
+);
+
+void level2_set_id_masks(
+    Level2Engine *eng,
+    int32_t       slot,
+    uint8_t       active_mask,
+    uint8_t       wrap_mask
 );
 
 void level2_set_ar_f32(

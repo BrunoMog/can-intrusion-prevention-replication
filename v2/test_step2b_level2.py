@@ -145,6 +145,38 @@ class TestLevel2PredictorC(unittest.TestCase):
         self.assertEqual(r_jump.l2_zone, L2_ZONE_SOFT)
         self.assertGreater(r_jump.r_l2, 50.0)
 
+    def test_wrap_mask_circular_prediction_and_active_mask_skip(self) -> None:
+        """Modulo-256 wrap_mask predicts smoothly across 255->0; active_mask skips noisy/mux bytes."""
+        caches = IpsCachesC11()
+        eng = Level2PredictorC(L2_VAR_AR_F32, eps_res=0.5)
+
+        # Byte 0: noisy/mux (excluded from active_mask=0x02). Byte 1: smooth wrapping counter (+2/frame).
+        # In unwrapped delta space, z[1] = 0.5, z[8+1] = 0.5 - 2/256 -> y_norm = 0.5 + (0.5 - z[8+1]) = 1.0 - z[8+1]
+        W = np.zeros((5, 33), dtype=np.float32)
+        b = np.zeros(5, dtype=np.float32)
+        W[1, 9] = -1.0  # -z_lag1[byte 1]
+        b[1] = 1.0      # 1.0 - (0.5 - 2/256) = 0.5 + 2/256 -> delta = +2!
+        eng.set_ar_f32(4, W, b)
+        eng.set_id_masks(4, active_mask=0x02, wrap_mask=0x02)
+        eng.set_id_cal(4, np.array([0.5, 0.5, 0.5, 0.5, 0.5], dtype=np.float32), tau_l2_soft=4.0)
+
+        # Feed 4 frames straddling 255->0 wrap: 251, 253, 255, 1 (while byte 0 jumps wildly!)
+        seq_vals = [(10, 251), (200, 253), (3, 255), (195, 1)]
+        for k, (b0, b1) in enumerate(seq_vals):
+            p8 = bytes([b0, b1, 0, 0, 0, 0, 0, 0])
+            self.assertTrue(eng.t2_commit_and_precompute(caches, 4, k + 1, (k + 1) * 10_000_000, p8))
+
+        # Next frame: byte 0 jumps wildly to 77 (ignored by active_mask!), byte 1 = 3 -> exact circular match!
+        r_ok = eng.eval_phase_b1(caches, 4, 1, bytes([77, 3, 0, 0, 0]))
+        self.assertEqual(r_ok.ready, 1)
+        self.assertEqual(r_ok.l2_zone, L2_ZONE_SAFE)
+        self.assertLess(r_ok.r_l2, 1e-4)
+
+        # Next frame: byte 1 wraps backwards/jumps to 45 -> err=42 -> SOFT!
+        r_atk = eng.eval_phase_b1(caches, 4, 1, bytes([77, 45, 0, 0, 0]))
+        self.assertEqual(r_atk.l2_zone, L2_ZONE_SOFT)
+        self.assertGreater(r_atk.r_l2, 35.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

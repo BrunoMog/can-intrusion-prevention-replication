@@ -33,14 +33,45 @@ static inline float clamp01(float v) {
     return v;
 }
 
+static inline float wrap256_f(float v) {
+    float p = fmodf(v, 256.0f);
+    if (p < 0.0f) p += 256.0f;
+    return p;
+}
+
+static inline float decode_pred_byte(float y_norm, uint8_t prev_b, uint8_t is_wrap) {
+    if (is_wrap) {
+        float delta = (y_norm - 0.5f) * 256.0f;
+        return wrap256_f((float)prev_b + delta);
+    }
+    return clamp01(y_norm) * 255.0f;
+}
+
 static inline void build_feature_z33(
     const uint8_t *hist_32,
     uint64_t       dt_ns,
+    uint8_t        wrap_mask,
     float          z[L2_IN_DIM]
 ) {
     const float inv255 = 1.0f / 255.0f;
-    for (int i = 0; i < 32; i++) {
-        z[i] = (float)hist_32[i] * inv255;
+    if (wrap_mask == 0u) {
+        for (int i = 0; i < 32; i++) {
+            z[i] = (float)hist_32[i] * inv255;
+        }
+    } else {
+        const float inv256 = 1.0f / 256.0f;
+        for (int k = 0; k < 4; k++) {
+            for (int b = 0; b < 8; b++) {
+                if (wrap_mask & (uint8_t)(1u << b)) {
+                    int d = (int)hist_32[k * 8 + b] - (int)hist_32[b];
+                    if (d >= 128) d -= 256;
+                    else if (d < -128) d += 256;
+                    z[k * 8 + b] = 0.5f + (float)d * inv256;
+                } else {
+                    z[k * 8 + b] = (float)hist_32[k * 8 + b] * inv255;
+                }
+            }
+        }
     }
     float dt_ms = (float)((double)dt_ns * 1e-6);
     if (dt_ms < 0.0f) dt_ms = 0.0f;
@@ -64,6 +95,8 @@ Level2Engine *level2_create(uint8_t variant, float eps_res) {
 
     for (uint32_t i = 0; i < IPS_MAX_CAN_ID_SLOTS; i++) {
         eng->cal_params[i].tau_l2_soft = eng->global_tau_l2_soft;
+        eng->cal_params[i].active_mask = 0xFFu;
+        eng->cal_params[i].wrap_mask = 0x00u;
         for (int b = 0; b < 5; b++) eng->cal_params[i].sigma_res[b] = 1.0f;
     }
 
@@ -149,6 +182,17 @@ void level2_set_id_cal(
         eng->cal_params[slot].sigma_res[b] = sigma_res[b];
     }
     eng->cal_params[slot].tau_l2_soft = tau_l2_soft;
+}
+
+void level2_set_id_masks(
+    Level2Engine *eng,
+    int32_t       slot,
+    uint8_t       active_mask,
+    uint8_t       wrap_mask
+) {
+    if (!eng || slot < 0 || (uint32_t)slot >= IPS_MAX_CAN_ID_SLOTS) return;
+    eng->cal_params[slot].active_mask = active_mask;
+    eng->cal_params[slot].wrap_mask = wrap_mask;
 }
 
 void level2_set_ar_f32(Level2Engine *eng, int32_t slot, const float *W_5x33, const float *b_5) {
@@ -268,8 +312,9 @@ void level2_predict_from_hist(
         return;
     }
 
+    uint8_t wm = eng->cal_params[slot].wrap_mask;
     float z[L2_IN_DIM];
-    build_feature_z33(hist_32, dt_ns, z);
+    build_feature_z33(hist_32, dt_ns, wm, z);
 
     if (eng->variant == L2_VAR_AR_F32) {
         const L2ArF32Weights *w = &eng->ar_f32[slot];
@@ -279,7 +324,7 @@ void level2_predict_from_hist(
             for (int j = 0; j < 33; j++) {
                 acc += row[j] * z[j];
             }
-            out_pred_5[o] = clamp255(acc * 255.0f);
+            out_pred_5[o] = decode_pred_byte(acc, hist_32[o], (uint8_t)((wm >> o) & 1u));
         }
         return;
     }
@@ -293,7 +338,7 @@ void level2_predict_from_hist(
                 acc += (float)row[j] * z[j];
             }
             float y_norm = w->b[o] + acc * w->scale[o];
-            out_pred_5[o] = clamp255(y_norm * 255.0f);
+            out_pred_5[o] = decode_pred_byte(y_norm, hist_32[o], (uint8_t)((wm >> o) & 1u));
         }
         return;
     }
@@ -311,8 +356,8 @@ void level2_predict_from_hist(
             float acc = w->b2[o];
             const float *row = w->W2[o];
             for (int i = 0; i < (int)L2_MLP_PERID_H; i++) acc += row[i] * h[i];
-            /* Residual around last normalized byte z[o] */
-            out_pred_5[o] = clamp01(z[o] + acc) * 255.0f;
+            /* Residual around last normalized byte z[o] (0.5 for wrap bytes) */
+            out_pred_5[o] = decode_pred_byte(z[o] + acc, hist_32[o], (uint8_t)((wm >> o) & 1u));
         }
         return;
     }
@@ -332,7 +377,7 @@ void level2_predict_from_hist(
             const int16_t *row = w->W2_q[o];
             for (int i = 0; i < (int)L2_MLP_PERID_H; i++) acc += (float)row[i] * h[i];
             float delta = w->b2[o] + acc * w->s2[o];
-            out_pred_5[o] = clamp01(z[o] + delta) * 255.0f;
+            out_pred_5[o] = decode_pred_byte(z[o] + delta, hist_32[o], (uint8_t)((wm >> o) & 1u));
         }
         return;
     }
@@ -354,7 +399,7 @@ void level2_predict_from_hist(
             float acc = w->b2[o];
             const float *row = w->W2[o];
             for (int i = 0; i < (int)L2_MLP_SHARED_H; i++) acc += row[i] * h[i];
-            out_pred_5[o] = clamp01(z[o] + acc) * 255.0f;
+            out_pred_5[o] = decode_pred_byte(z[o] + acc, hist_32[o], (uint8_t)((wm >> o) & 1u));
         }
     }
 }
@@ -369,14 +414,15 @@ int level2_predict_ar8_from_hist(
     if (!eng || !eng->ar8_f32 || slot < 0 || (uint32_t)slot >= IPS_MAX_CAN_ID_SLOTS || !eng->cal_params[slot].trained) {
         return 0;
     }
+    uint8_t wm = eng->cal_params[slot].wrap_mask;
     float z[L2_IN_DIM];
-    build_feature_z33(hist_32, dt_ns, z);
+    build_feature_z33(hist_32, dt_ns, wm, z);
     const L2Ar8F32Weights *w = &eng->ar8_f32[slot];
     for (int o = 0; o < 8; o++) {
         float acc = w->b[o];
         const float *row = w->W[o];
         for (int j = 0; j < 33; j++) acc += row[j] * z[j];
-        out_pred_8[o] = clamp255(acc * 255.0f);
+        out_pred_8[o] = decode_pred_byte(acc, hist_32[o], (uint8_t)((wm >> o) & 1u));
     }
     return 1;
 }
@@ -475,6 +521,9 @@ Level2PhaseB1Result level2_eval_phase_b1(
     if (!eng || !caches || slot < 0 || (uint32_t)slot >= IPS_MAX_CAN_ID_SLOTS) return out;
     const L2IdCalParams *cp = &eng->cal_params[slot];
     if (!cp->trained) return out;
+    uint8_t am = cp->active_mask;
+    if ((am & 0x1Fu) == 0u) return out;
+    uint8_t wm = cp->wrap_mask;
 
     const CanIdTemporalState *snap = ips_c11_t1_read_temporal(caches, (uint32_t)slot);
     if (!snap || snap->warmup_count < (uint16_t)L2_HIST_K) return out;
@@ -484,7 +533,12 @@ Level2PhaseB1Result level2_eval_phase_b1(
     float eps = eng->eps_res;
     float max_r = 0.0f;
     for (int b = 0; b < 5; b++) {
+        if (!(am & (uint8_t)(1u << b))) continue;
         float err = fabsf((float)d5[b] - snap->pred_next[b]);
+        if (wm & (uint8_t)(1u << b)) {
+            float c = 256.0f - err;
+            if (c < err) err = c;
+        }
         float r = err / (sqrt_g * cp->sigma_res[b] + eps);
         if (r > max_r) max_r = r;
     }
