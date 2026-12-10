@@ -28,12 +28,18 @@ _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "ISO C11 lock-free atomic uint32_t req
 #define IPS_SRC_SHADOW_ADMIT       (1u << 5)
 #define IPS_SRC_R_L2               (1u << 6)
 #define IPS_SRC_DOMAIN_EXCL        (1u << 7)
+#define IPS_SRC_R_L3               (1u << 8)
 
-static inline int ips_c11_may_admit_block_prefix(uint8_t src_mask) {
-    uint8_t allow = (uint8_t)(IPS_SRC_L0_STATIC | IPS_SRC_UNSEEN_ID | IPS_SRC_DOMAIN_EXCL | IPS_SRC_R_L1);
-    uint8_t forbid = (uint8_t)(IPS_SRC_R_DT | IPS_SRC_R_L2 | IPS_SRC_SUFFIX_DIV | IPS_SRC_SHADOW_ADMIT);
+static inline int ips_c11_may_admit_block_prefix(uint16_t src_mask) {
+    uint16_t allow = (uint16_t)(IPS_SRC_L0_STATIC | IPS_SRC_UNSEEN_ID | IPS_SRC_DOMAIN_EXCL | IPS_SRC_R_L1);
+    uint16_t forbid = (uint16_t)(
+        IPS_SRC_R_DT | IPS_SRC_R_L2 | IPS_SRC_R_L3 | IPS_SRC_SUFFIX_DIV | IPS_SRC_SHADOW_ADMIT
+    );
     return ((src_mask & allow) != 0u) && ((src_mask & forbid) == 0u);
 }
+
+/* Non-inline exported symbol for ctypes / FFI contract verification */
+int ips_c11_may_admit_block_prefix_fn(uint16_t src_mask);
 
 /* Cache 1 quarantine / pending states */
 #define IPS_C1_EMPTY               0u
@@ -160,8 +166,9 @@ typedef struct {
     uint64_t ts_ns;
     uint64_t payload_u64;
     uint16_t can_id;
+    uint16_t src_mask;         /* IPS_SRC_* explicit suspect-origin bitmask (16-bit for L3) */
     uint8_t  event_type;       /* IPS_EVT_* */
-    uint8_t  src_mask;         /* IPS_SRC_* explicit suspect-origin bitmask */
+    uint8_t  _pad[3];
 } IpsEventT1ToT2;
 
 typedef struct {
@@ -169,8 +176,9 @@ typedef struct {
     uint64_t ts_ns;
     uint64_t payload_u64;
     uint16_t can_id;
-    uint8_t  src_mask;         /* IPS_SRC_* explicit suspect-origin bitmask */
+    uint16_t src_mask;         /* IPS_SRC_* explicit suspect-origin bitmask (16-bit for L3) */
     uint8_t  from_suffix_div;
+    uint8_t  _pad[3];
 } IpsStage2Job;
 
 typedef struct {
@@ -179,9 +187,10 @@ typedef struct {
     uint64_t payload_u64;
     double   s2_score;         /* Signed decision_function (< 0 => anomaly; < tau_block_cache => high conf) */
     uint16_t can_id;
+    uint16_t src_mask;         /* IPS_SRC_* explicit suspect-origin bitmask (16-bit for L3) */
     uint8_t  verdict;          /* IPS_S2_VERDICT_ALLOW / BLOCK */
-    uint8_t  src_mask;         /* IPS_SRC_* explicit suspect-origin bitmask */
     uint8_t  from_suffix_div;
+    uint8_t  _pad[2];
 } IpsStage2Verdict;
 
 typedef struct {

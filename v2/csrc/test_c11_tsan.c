@@ -293,14 +293,17 @@ static void test_generation_bound_quota_and_c11_contracts(void) {
     IpsLookupResult r_gen = ips_c11_lookup_block_full(st, 0x155u, p, 200ULL);
     assert(r_gen.hit == 0u && r_gen.contended == 1u);
 
-    /* 2. C11 explicit src_mask contract parity with Python */
+    /* 2. C11 explicit uint16_t src_mask contract parity with Python (including IPS_SRC_R_L3) */
     assert(ips_c11_may_admit_block_prefix(IPS_SRC_L0_STATIC) == 1);
     assert(ips_c11_may_admit_block_prefix(IPS_SRC_UNSEEN_ID) == 1);
     assert(ips_c11_may_admit_block_prefix(IPS_SRC_R_DT) == 0);
     assert(ips_c11_may_admit_block_prefix(IPS_SRC_R_L2) == 0);
+    assert(ips_c11_may_admit_block_prefix(IPS_SRC_R_L3) == 0);
     assert(ips_c11_may_admit_block_prefix(IPS_SRC_SUFFIX_DIV) == 0);
     assert(ips_c11_may_admit_block_prefix(IPS_SRC_SHADOW_ADMIT) == 0);
-    assert(ips_c11_may_admit_block_prefix((uint8_t)(IPS_SRC_L0_STATIC | IPS_SRC_R_DT)) == 0);
+    assert(ips_c11_may_admit_block_prefix((uint16_t)(IPS_SRC_L0_STATIC | IPS_SRC_R_DT)) == 0);
+    assert(ips_c11_may_admit_block_prefix((uint16_t)(IPS_SRC_L0_STATIC | IPS_SRC_R_L3)) == 0);
+    assert(ips_c11_may_admit_block_prefix_fn(IPS_SRC_R_L3) == 0);
 
     /* 3. C11 T2 per-prefix pending counter keeps quarantine active until ALL jobs finish */
     ips_c11_t2_set_quarantine(st, 0x155u, p, IPS_C1_PENDING_SUFFIX, 1000000ULL, 1u, 100ULL);

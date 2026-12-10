@@ -31,6 +31,7 @@ _C_HDR = os.path.join(V2_DIR, "csrc", "ips_caches_c11.h")
 
 IPS_C1_PENDING_S2 = 1
 IPS_C1_PENDING_SUFFIX = 2
+SRC_R_L3 = 1 << 8
 
 _LIB: Optional[ctypes.CDLL] = None
 
@@ -77,6 +78,9 @@ def _ensure_lib() -> ctypes.CDLL:
 
     lib.ips_c11_memory_bytes.argtypes = [ctypes.c_void_p]
     lib.ips_c11_memory_bytes.restype = ctypes.c_size_t
+
+    lib.ips_c11_may_admit_block_prefix_fn.argtypes = [ctypes.c_uint16]
+    lib.ips_c11_may_admit_block_prefix_fn.restype = ctypes.c_int
 
     for fn_name in (
         "ips_c11_lookup_allow",
@@ -165,6 +169,12 @@ def _ensure_lib() -> ctypes.CDLL:
 
     _LIB = lib
     return lib
+
+
+def c11_may_admit_block_prefix(src_mask: int) -> bool:
+    """Invoke the exported ISO C11 uint16_t `ips_c11_may_admit_block_prefix` contract directly."""
+    lib = _ensure_lib()
+    return bool(int(lib.ips_c11_may_admit_block_prefix_fn(int(src_mask) & 0xFFFF)))
 
 
 class IpsCachesC11:

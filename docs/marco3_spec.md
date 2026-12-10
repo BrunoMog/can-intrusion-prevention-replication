@@ -181,7 +181,7 @@ Para suportar o 9º bit de origem (`IPS_SRC_R_L3`) sem truncamento silencioso em
    * Assinatura `ips_c11_may_admit_block_prefix(uint16_t src_mask)` incluindo `IPS_SRC_R_L3` no conjunto `forbid`;
    * Campos `uint16_t src_mask;` em `IpsEventT1ToT2`, `IpsStage2Job` e `IpsStage2Verdict` (reajustando *padding* explícito).
 2. `v2/csrc/test_c11_tsan.c`: atualização dos casts e testes de contrato C11 incluindo `IPS_SRC_R_L3` e `(IPS_SRC_L0_STATIC | IPS_SRC_R_L3) -> 0`.
-3. `v2/c11_caches.py`: atualização de `ctypes` para `ctypes.c_uint16` em qualquer wrapper de `src_mask` e exportação da constante `SRC_R_L3 = 1 << 8`.
+3. `v2/ips_caches.py`: atualização de `ctypes` para `ctypes.c_uint16` no wrapper de `ips_c11_may_admit_block_prefix` e exportação da constante `SRC_R_L3 = 1 << 8`.
 4. `v2/level1_temporal.py`, `v2/level2_policy.py` e nova `v2/level3_policy.py`: propagação de `SRC_R_L3` no bitmask Python `int` e proibição explícita em `Cache2_BLOCK_PREFIX` e `Cache2_BLOCK_FULL`.
 
 ### 3.2 Estruturas C11 Lock-Free e Contrato de Escritor Único (`v2/csrc/level3_cross_id.h`)
@@ -311,7 +311,7 @@ Todos os injetores atuam sobre o **Bloco 3 (Teste Cego)** com ECU atacante separ
 ### 5.3 Controles Obrigatórios de Não-Regressão
 
 * **`OpelAstra`:** `testing` (benigno puro + `MultiECU8`), `replay`, `dosattack`, `Step 1B`, `Ramp 1B`, `Stale Replay`, `suffix_rec75`, `suffix_live`.
-* **`RenaultClio`:** `testing` (benigno puro + `MultiECU8`), `replay`, `dosattack`.
+* **`RenaultClio`:** `testing` (benigno puro + `MultiECU8`), `dosattack` (`0x000`, `DLC = 8`) e `fuzzing_payload` (`0x18A`, `DLC = 8`). *(Nota de protocolo: `RenaultClio/replay.log` injeta `2C6#FFFFFFFFFFF0` com `DLC = 6`, ficando fora do filtro estrito `dlc_only_8 = True` da `v2.0`.)*
 * **`Speedometer` e `Car-Hacking Fuzzing`:** ambos devem resultar em `num_l3_calibrated == 0` (*fallback* limpo, zero regressão).
 
 ---

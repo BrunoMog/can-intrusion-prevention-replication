@@ -681,3 +681,445 @@ def inject_in_cadence_stale_replay_attack(
         label=lbl,
         attack_group=grp,
     )
+
+
+# ==============================================================================
+# Marco 3: RenaultClio Loader & Causal Cross-ID Masquerade / Stress Injectors
+# ==============================================================================
+
+
+def load_renault_clio_chrono(
+    attack_scenario: str = "testing",
+    train_frac: float = 0.75,
+    max_train_cal_frames: int = 120_000,
+    max_test_frames: Optional[int] = None,
+) -> ChronoSplit:
+    """Load RenaultClio chronologically using official `training.log` (75/25) and test log.
+
+    Supported DLC=8 `attack_scenario`: 'testing' (pure benign), 'dosattack',
+    'fuzzing_payload', 'fuzzing_canid', 'diagnostic'.
+    All ground-truth labels strictly follow `datasets/data/RenaultClio/README`.
+    Note: `RenaultClio/replay.log` injects `2C6#FFFFFFFFFFF0` (DLC=6) and is therefore
+    outside the strict CAN 2.0A DLC=8 filter of v2.0.
+    """
+    if attack_scenario == "replay":
+        raise ValueError(
+            "RenaultClio/replay.log injects 2C6#FFFFFFFFFFF0 (DLC=6), outside the v2.0 DLC=8 protocol."
+        )
+    base_dir = os.path.join(ROOT_DIR, "datasets", "data", "RenaultClio")
+    train_log = os.path.join(base_dir, "training.log")
+    test_log = os.path.join(base_dir, f"{attack_scenario}.log")
+    if not os.path.exists(test_log):
+        raise FileNotFoundError(f"RenaultClio log not found: {test_log}")
+
+    tr_full, t0_sec = _load_candump_log(
+        train_log,
+        name="RenaultClio_train_full",
+        dlc_only_8=True,
+        max_frames=max_train_cal_frames,
+    )
+    n_tr = int(len(tr_full) * train_frac)
+    train_trace = tr_full.slice(0, n_tr, "_train")
+    cal_trace = tr_full.slice(n_tr, len(tr_full), "_cal")
+
+    te_trace, _ = _load_candump_log(
+        test_log,
+        name=f"RenaultClio_{attack_scenario}",
+        dlc_only_8=True,
+        max_frames=max_test_frames,
+        t0_ref_sec=t0_sec,
+    )
+
+    lbl = np.zeros(len(te_trace), dtype=np.uint8)
+    ts_abs = (te_trace.ts_ns.astype(np.float64) / 1e9) + t0_sec
+
+    if attack_scenario == "dosattack":
+        # README: 000#0000000000000000, 1508687506.000236 .. 1508687515.999845
+        in_win = (ts_abs >= 1508687506.0000) & (ts_abs <= 1508687516.0000)
+        lbl[in_win & (te_trace.can_id == 0x000)] = 1
+    elif attack_scenario == "fuzzing_payload":
+        # README: 18A#FFFFFFFFFFFFFFFF (10 frames at 1508687506.038..1508687506.130)
+        ff = np.full(8, 0xFF, dtype=np.uint8)
+        match_pay = np.all(te_trace.payload == ff[None, :], axis=1)
+        lbl[(te_trace.can_id == 0x18A) & match_pay] = 1
+    elif attack_scenario == "fuzzing_canid":
+        # README: unseen IDs 0x111, 0x222, 0x333, 0x444 with payload 0000000000000000
+        zz = np.zeros(8, dtype=np.uint8)
+        match_id = np.isin(te_trace.can_id, [0x111, 0x222, 0x333, 0x444])
+        match_pay = np.all(te_trace.payload == zz[None, :], axis=1)
+        lbl[match_id & match_pay] = 1
+    elif attack_scenario == "diagnostic":
+        # README: 0x760, 0x7E0, 0x726 with payload 0000000000000000
+        zz = np.zeros(8, dtype=np.uint8)
+        match_id = np.isin(te_trace.can_id, [0x760, 0x7E0, 0x726])
+        match_pay = np.all(te_trace.payload == zz[None, :], axis=1)
+        lbl[match_id & match_pay] = 1
+    elif attack_scenario != "testing":
+        raise ValueError(f"Unsupported RenaultClio scenario: {attack_scenario}")
+
+    te_trace.label = lbl
+    te_trace.attack_group = compute_attack_episodes(te_trace.ts_ns, lbl)
+
+    split = ChronoSplit(
+        dataset_name=f"RenaultClio_{attack_scenario}",
+        train=train_trace,
+        cal=cal_trace,
+        test=te_trace,
+    )
+    split.verify_no_leakage()
+    return split
+
+
+def _select_active_cross_id_windows(
+    ts_ns: np.ndarray,
+    id_pos: np.ndarray,
+    col_vals: np.ndarray,
+    n_bursts: int = 10,
+    burst_dur_ns: int = 2_000_000_000,
+    min_gap_ns: int = 500_000_000,
+    prefer_smooth_onset: bool = True,
+    min_warmup_frames: int = 25,
+) -> List[Tuple[int, int]]:
+    """Select up to `n_bursts` non-overlapping active windows `(start_k, end_k)` in `id_pos` space.
+
+    Each window spans `burst_dur_ns`, maintains `>= min_gap_ns` separation, and prioritizes
+    high dynamic excursion (`max - min`) while optionally preferring smooth onset (`|dx| <= 1`)
+    so Plateau-Freeze does not induce an artificial frame-1 intra-ID step.
+    """
+    n_id = len(id_pos)
+    if n_id < min_warmup_frames + 12:
+        return []
+
+    t_id = ts_ns[id_pos]
+    cands: List[Tuple[float, int, int, int]] = []  # (score, start_k, end_k, delta)
+
+    # Scan candidate start positions spaced by ~250 ms
+    step_ns = 250_000_000
+    last_scan_t = -10**18
+    for k in range(min_warmup_frames, n_id - 6):
+        tk = int(t_id[k])
+        if tk - last_scan_t < step_ns:
+            continue
+        last_scan_t = tk
+        end_k = int(np.searchsorted(t_id, tk + burst_dur_ns, side="right")) - 1
+        if end_k <= k + 5 or end_k >= n_id - 5:
+            continue
+        seg = col_vals[k : end_k + 1]
+        anchor = int(col_vals[k - 1])
+        win_delta = int(np.max(np.abs(seg - anchor)))
+        if win_delta < 3:
+            continue
+        onset_jump = abs(int(col_vals[k]) - anchor)
+        # Reward genuine physical excursion; penalize abrupt initial jump when smooth onset desired
+        score = float(win_delta) - (8.0 * float(max(0, onset_jump - 1)) if prefer_smooth_onset else 0.0)
+        cands.append((score, k, end_k, win_delta))
+
+    # Greedily select highest-scoring non-overlapping windows with >= min_gap_ns separation
+    cands.sort(key=lambda z: (-z[0], z[1]))
+    chosen: List[Tuple[int, int]] = []
+    for _sc, sk, ek, _wd in cands:
+        ts_s = int(t_id[sk])
+        ts_e = int(t_id[ek])
+        overlap = False
+        for ck_s, ck_e in chosen:
+            if not (ts_e + min_gap_ns < int(t_id[ck_s]) or ts_s > int(t_id[ck_e]) + min_gap_ns):
+                overlap = True
+                break
+        if not overlap:
+            chosen.append((sk, ek))
+            if len(chosen) >= n_bursts:
+                break
+
+    chosen.sort(key=lambda z: z[0])
+    return chosen
+
+
+def inject_cross_id_plateau_freeze(
+    benign_trace: CanTrace,
+    target_can_id: int,
+    target_byte: int,
+    n_bursts: int = 10,
+    burst_dur_ns: int = 2_000_000_000,
+    min_gap_ns: int = 500_000_000,
+) -> CanTrace:
+    """In-place, in-cadence, 1-byte Plateau-Freeze Masquerade (zero intra-ID jump!).
+
+    Freezes strictly `target_byte` of `target_can_id` at the exact previous benign value
+    while the vehicle maneuvers and partner CAN IDs evolve naturally.
+    """
+    ts = benign_trace.ts_ns.copy()
+    cid = benign_trace.can_id.copy()
+    pay = benign_trace.payload.copy()
+    lbl = benign_trace.label.copy()
+    grp = benign_trace.attack_group.copy()
+
+    id_pos = np.flatnonzero(cid == target_can_id)
+    col_vals = pay[id_pos, target_byte].astype(np.int32)
+    windows = _select_active_cross_id_windows(
+        ts, id_pos, col_vals, n_bursts=n_bursts, burst_dur_ns=burst_dur_ns,
+        min_gap_ns=min_gap_ns, prefer_smooth_onset=True,
+    )
+    if not windows:
+        raise ValueError(f"No active windows found for Plateau-Freeze on 0x{target_can_id:03X}:D{target_byte}")
+
+    ep_id = int(np.max(grp)) if len(grp) > 0 else 0
+    for sk, ek in windows:
+        ep_id += 1
+        anchor_val = np.uint8(pay[int(id_pos[sk - 1]), target_byte])
+        for k in range(sk, ek + 1):
+            idx = int(id_pos[k])
+            pay[idx, target_byte] = anchor_val
+            lbl[idx] = 1
+            grp[idx] = ep_id
+
+    return CanTrace(
+        name=f"{benign_trace.name}_xid_freeze_0x{target_can_id:03X}_D{target_byte}",
+        ts_ns=ts,
+        can_id=cid,
+        payload=pay,
+        label=lbl,
+        attack_group=grp,
+    )
+
+
+def inject_cross_id_slow_drift(
+    benign_trace: CanTrace,
+    train_trace: CanTrace,
+    target_can_id: int,
+    target_byte: int,
+    n_bursts: int = 10,
+    burst_dur_ns: int = 2_000_000_000,
+    step_every: Optional[int] = None,
+    min_gap_ns: int = 500_000_000,
+) -> CanTrace:
+    """Strictly CAUSAL, in-cadence, strictly in-range 1-byte Sub-Threshold Slow-Drift Masquerade.
+
+    Chooses drift direction EXCLUSIVELY from past history `[t0-4 .. t0-1]` (zero future peek!),
+    drifting `target_byte` by ±1 byte every `step_every` frames (below AR4's threshold) while
+    clamping strictly inside Bloco-1 `[lo_b, hi_b]`.
+    """
+    ref_pay = train_trace.payload[train_trace.can_id == target_can_id]
+    if len(ref_pay) == 0:
+        raise ValueError(f"No Bloco-1 reference frames for 0x{target_can_id:03X}")
+    lo_b = int(np.min(ref_pay[:, target_byte]))
+    hi_b = int(np.max(ref_pay[:, target_byte]))
+
+    ts = benign_trace.ts_ns.copy()
+    cid = benign_trace.can_id.copy()
+    pay = benign_trace.payload.copy()
+    lbl = benign_trace.label.copy()
+    grp = benign_trace.attack_group.copy()
+
+    id_pos = np.flatnonzero(cid == target_can_id)
+    col_vals = pay[id_pos, target_byte].astype(np.int32)
+    if step_every is None:
+        med_dt_ms = float(np.median(np.diff(ts[id_pos]))) / 1e6 if len(id_pos) > 2 else 20.0
+        step_every = 1 if med_dt_ms >= 80.0 else 3
+
+    windows = _select_active_cross_id_windows(
+        ts, id_pos, col_vals, n_bursts=n_bursts, burst_dur_ns=burst_dur_ns,
+        min_gap_ns=min_gap_ns, prefer_smooth_onset=True,
+    )
+    if not windows:
+        raise ValueError(f"No active windows found for Slow-Drift on 0x{target_can_id:03X}:D{target_byte}")
+
+    orig_col = col_vals.copy()
+    ep_id = int(np.max(grp)) if len(grp) > 0 else 0
+    for sk, ek in windows:
+        ep_id += 1
+        anchor = int(orig_col[sk - 1])
+        # Strictly causal direction from past 4 frames ONLY (zero future knowledge)
+        past_delta = int(orig_col[sk - 1]) - int(orig_col[max(0, sk - 4)])
+        if past_delta > 0:
+            direction = -1
+        elif past_delta < 0:
+            direction = 1
+        else:
+            direction = 1 if (hi_b - anchor) >= (anchor - lo_b) else -1
+        # Avoid immediate saturation at boundary if headroom < 5 bytes
+        headroom = (hi_b - anchor) if direction > 0 else (anchor - lo_b)
+        if headroom < 5:
+            direction = -direction
+
+        cur = anchor
+        for step_idx, k in enumerate(range(sk, ek + 1)):
+            if step_idx > 0 and (step_idx % step_every == 0):
+                cur = max(lo_b, min(hi_b, cur + direction))
+            idx = int(id_pos[k])
+            pay[idx, target_byte] = np.uint8(cur)
+            lbl[idx] = 1
+            grp[idx] = ep_id
+
+    return CanTrace(
+        name=f"{benign_trace.name}_xid_slowdrift_0x{target_can_id:03X}_D{target_byte}",
+        ts_ns=ts,
+        can_id=cid,
+        payload=pay,
+        label=lbl,
+        attack_group=grp,
+    )
+
+
+def inject_cross_id_contradictory_replay(
+    benign_trace: CanTrace,
+    target_can_id: int,
+    target_byte: int,
+    n_bursts: int = 10,
+    burst_dur_ns: int = 2_000_000_000,
+    min_gap_ns: int = 500_000_000,
+    ramp_frames: int = 3,
+) -> CanTrace:
+    """In-place, in-cadence, strictly 1-byte Cross-ID Contradictory Replay with 3-frame entry ramp.
+
+    Mutates ONLY `target_byte` (preserving the other 7 bytes intact to isolate Cross-ID effects),
+    splicing a real smooth segment of `target_can_id` from a distant driving regime (>= 5 s away)
+    with a `ramp_frames` linear entry transition so intra-ID AR4 sees minimal boundary jump.
+    """
+    ts = benign_trace.ts_ns.copy()
+    cid = benign_trace.can_id.copy()
+    pay = benign_trace.payload.copy()
+    lbl = benign_trace.label.copy()
+    grp = benign_trace.attack_group.copy()
+
+    id_pos = np.flatnonzero(cid == target_can_id)
+    orig_col = pay[id_pos, target_byte].astype(np.int32)
+    t_id = ts[id_pos]
+    windows = _select_active_cross_id_windows(
+        ts, id_pos, orig_col, n_bursts=n_bursts, burst_dur_ns=burst_dur_ns,
+        min_gap_ns=min_gap_ns, prefer_smooth_onset=True,
+    )
+    if not windows:
+        raise ValueError(f"No active windows found for Contradictory Replay on 0x{target_can_id:03X}:D{target_byte}")
+
+    ep_id = int(np.max(grp)) if len(grp) > 0 else 0
+    for sk, ek in windows:
+        ep_id += 1
+        blen = ek - sk + 1
+        live_mean = float(np.mean(orig_col[sk : ek + 1]))
+        anchor = float(orig_col[sk - 1])
+        t_start = int(t_id[sk])
+        t_end = int(t_id[ek])
+
+        # Find a distant authentic segment (>= 5 s away) maximizing cross-ID regime contradiction
+        best_src_k = -1
+        best_diff = -1.0
+        stride = max(1, (len(id_pos) - blen) // 80)
+        for src_k in range(0, len(id_pos) - blen, stride):
+            if int(t_id[src_k + blen - 1]) >= t_start - 5_000_000_000 and int(t_id[src_k]) <= t_end + 5_000_000_000:
+                continue
+            d = abs(float(np.mean(orig_col[src_k : src_k + blen])) - live_mean)
+            if d > best_diff:
+                best_diff = d
+                best_src_k = src_k
+
+        if best_src_k < 0:
+            # Fallback if trace is short: pick most distant segment at least 1 s away
+            for src_k in range(0, len(id_pos) - blen, stride):
+                if abs(int(t_id[src_k]) - t_start) < 1_000_000_000:
+                    continue
+                d = abs(float(np.mean(orig_col[src_k : src_k + blen])) - live_mean)
+                if d > best_diff:
+                    best_diff = d
+                    best_src_k = src_k
+        if best_src_k < 0:
+            continue
+
+        src_seg = orig_col[best_src_k : best_src_k + blen].astype(np.float64)
+        rf = min(ramp_frames, blen - 1)
+        for j in range(blen):
+            if j < rf:
+                frac = float(j + 1) / float(rf + 1)
+                val = int(round(anchor + frac * (src_seg[rf] - anchor)))
+            else:
+                val = int(round(src_seg[j]))
+            val = max(0, min(255, val))
+            idx = int(id_pos[sk + j])
+            pay[idx, target_byte] = np.uint8(val)
+            lbl[idx] = 1
+            grp[idx] = ep_id
+
+    return CanTrace(
+        name=f"{benign_trace.name}_xid_creplay_0x{target_can_id:03X}_D{target_byte}",
+        ts_ns=ts,
+        can_id=cid,
+        payload=pay,
+        label=lbl,
+        attack_group=grp,
+    )
+
+
+def inject_partner_silence_stress(
+    benign_trace: CanTrace,
+    partner_can_id: int,
+    target_can_id: Optional[int] = None,
+    target_byte: Optional[int] = None,
+    mode: str = "benign_silence",
+    n_windows: int = 5,
+    window_dur_ns: int = 2_000_000_000,
+    include_global_silence: bool = True,
+) -> CanTrace:
+    """Partner-Silence / Suspension Stress Injector (Modes 4a and 4b).
+
+    - `mode == "benign_silence"` (4a): drops `partner_can_id` in `n_windows` of `2 s` during
+      pure benign driving (+ optional `1.2 s` global bus silence gap testing `valid_count == 0`).
+    - `mode == "attack_with_silence"` (4b): applies 1-byte `Plateau-Freeze` on
+      `(target_can_id, target_byte)` while simultaneously dropping `partner_can_id` from
+      `1.2 s` before each burst through its end (testing Attention softmax renormalization
+      vs. fixed-weight Linear under partner dropout!).
+    """
+    ts = benign_trace.ts_ns.copy()
+    cid = benign_trace.can_id.copy()
+    pay = benign_trace.payload.copy()
+    lbl = benign_trace.label.copy()
+    grp = benign_trace.attack_group.copy()
+    keep = np.ones(len(ts), dtype=bool)
+
+    if mode == "benign_silence":
+        t0 = int(ts[0])
+        t1 = int(ts[-1])
+        span = t1 - t0
+        for w in range(n_windows):
+            ws = t0 + int((w + 1) * span / (n_windows + 2))
+            we = ws + window_dur_ns
+            drop_mask = (cid == partner_can_id) & (ts >= ws) & (ts <= we)
+            keep[drop_mask] = False
+        if include_global_silence and len(ts) > 200:
+            # Insert a clean 1.2 s global silence gap near 80% of the trace (all partners expire > T_max)
+            gap_idx = int(len(ts) * 0.80)
+            ts[gap_idx:] += 1_200_000_000
+        tag = f"xid_silence_benign_drop0x{partner_can_id:03X}"
+    elif mode == "attack_with_silence":
+        if target_can_id is None or target_byte is None:
+            raise ValueError("target_can_id and target_byte required for mode='attack_with_silence'")
+        id_pos = np.flatnonzero(cid == target_can_id)
+        col_vals = pay[id_pos, target_byte].astype(np.int32)
+        windows = _select_active_cross_id_windows(
+            ts, id_pos, col_vals, n_bursts=n_windows, burst_dur_ns=window_dur_ns,
+            min_gap_ns=1_500_000_000, prefer_smooth_onset=True,
+        )
+        if not windows:
+            raise ValueError(f"No active windows found for attack_with_silence on 0x{target_can_id:03X}:D{target_byte}")
+        ep_id = int(np.max(grp)) if len(grp) > 0 else 0
+        for sk, ek in windows:
+            ep_id += 1
+            anchor_val = np.uint8(pay[int(id_pos[sk - 1]), target_byte])
+            ws = int(ts[int(id_pos[sk])]) - 1_200_000_000  # Drop partner 1.2s early so age > T_max!
+            we = int(ts[int(id_pos[ek])])
+            keep[(cid == partner_can_id) & (ts >= ws) & (ts <= we)] = False
+            for k in range(sk, ek + 1):
+                idx = int(id_pos[k])
+                pay[idx, target_byte] = anchor_val
+                lbl[idx] = 1
+                grp[idx] = ep_id
+        tag = f"xid_silence_atk_0x{target_can_id:03X}_D{target_byte}_drop0x{partner_can_id:03X}"
+    else:
+        raise ValueError(f"Unknown partner silence mode: {mode}")
+
+    return CanTrace(
+        name=f"{benign_trace.name}_{tag}",
+        ts_ns=np.ascontiguousarray(ts[keep]),
+        can_id=np.ascontiguousarray(cid[keep]),
+        payload=np.ascontiguousarray(pay[keep]),
+        label=np.ascontiguousarray(lbl[keep]),
+        attack_group=np.ascontiguousarray(grp[keep]),
+    )

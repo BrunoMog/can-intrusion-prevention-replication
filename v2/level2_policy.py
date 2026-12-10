@@ -48,6 +48,7 @@ from level1_temporal import (
 
 SRC_R_L2 = 1 << 6
 SRC_DOMAIN_EXCL = 1 << 7
+SRC_R_L3 = 1 << 8
 from level2_predictor import (
     L2_VAR_AR_F32,
     L2_ZONE_SAFE,
@@ -808,7 +809,7 @@ class Marco2IntegratedPolicy:
                         )
                         prefix_evidence = has_static_prefix_src or is_explicit_prefix_viol
                         forbid_prefix = (
-                            bool(src_mask & (SRC_R_DT | SRC_SUFFIX_DIV | SRC_SHADOW_ADMIT))
+                            bool(src_mask & (SRC_R_DT | SRC_R_L3 | SRC_SUFFIX_DIV | SRC_SHADOW_ADMIT))
                             or is_explicit_suffix_viol
                             or (
                                 bool(src_mask & SRC_R_L2)

@@ -90,6 +90,8 @@ class SimConfigV2:
     """CAN 2.0A physical & timing configuration."""
 
     name: str = "v2_sim"
+    wire_budget_phase_a_ns: int = 80_000   # 80 us nominal at 500 kbps (ID+DLC -> D4: 40 bits)
+    phase_a_margin_ns: int = 10_000        # Extra Phase A jitter/safety margin (with 10us hw -> 60us)
     wire_budget_d4_ns: int = 86_000        # 86 us nominal at 500 kbps (43 bits)
     wire_budget_d7_ns: int = 38_000        # 38 us nominal at 500 kbps (19 bits)
     hw_overhead_ns: int = 0                # T_rx_decode + T_io/ipc + T_tx_prop + T_jitter
@@ -99,6 +101,10 @@ class SimConfigV2:
     max_retransmits_per_frame: int = 64    # Guard against infinite retransmit loops if TEC disabled
     ecu_map: Optional[Dict[int, int]] = None  # None => per-CAN-ID proxy; dict => multi-ID ECU
     separate_attacker_ecu: bool = False    # True => external rogue ECU (-1) has its own TEC/Bus-Off
+
+    @property
+    def code_budget_phase_a_ns(self) -> int:
+        return max(0, self.wire_budget_phase_a_ns - self.hw_overhead_ns - self.phase_a_margin_ns)
 
     @property
     def code_budget_d4_ns(self) -> int:
@@ -204,6 +210,8 @@ class SimulationMetricsV2:
     stage2_dispatches: int
     stage2_queue_drops: int
     late_s2_state_skips: int
+    deadline_misses_phase_a: int = 0
+    episode_prevention_rates: Dict[int, float] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -256,6 +264,7 @@ def run_can_simulation_v2(
     retransmissions_scheduled = 0
 
     d4_aborts_no_s2_bytes = 0
+    deadline_misses_phase_a = 0
     deadline_misses_d4 = 0
     deadline_misses_d7 = 0
     suffix_divergences = 0
@@ -282,7 +291,7 @@ def run_can_simulation_v2(
     ) -> None:
         nonlocal frame_seq, heap_tie, tec_max, error_warning_events, error_passive_events
         nonlocal bus_off_events, retransmissions_scheduled, d4_aborts_no_s2_bytes
-        nonlocal deadline_misses_d4, deadline_misses_d7, suffix_divergences
+        nonlocal deadline_misses_phase_a, deadline_misses_d4, deadline_misses_d7, suffix_divergences
 
         ecu_id = _get_ecu_id(cid, is_attack)
         st = ecu_states[ecu_id]
@@ -308,12 +317,18 @@ def run_can_simulation_v2(
         frame_seq += 1
         policy.advance_time(sim_t_ns)
 
-        # --- Phase A (CAN ID + DLC arrival) ---
+        # --- Phase A (CAN ID + DLC arrival, 80 us wire window -> 60 us code budget) ---
         a_out = policy.on_phase_a(PhaseAInfo(frame_seq=frame_seq, ts_ns=sim_t_ns, can_id=cid))
+        a_exec_ns = a_out.exec_ns if a_out is not None else 0
+        phase_a_overflow_ns = 0
+        if a_exec_ns > cfg.code_budget_phase_a_ns:
+            deadline_misses_phase_a += 1
+            phase_a_overflow_ns = a_exec_ns - cfg.code_budget_phase_a_ns
 
         # --- Phase B1 (D4 arrival: strictly 5 bytes only!) ---
         if a_out is not None and a_out.decision == Decision.BLOCK_D4:
             b1_out = a_out
+            effective_b1_exec_ns = b1_out.exec_ns
         else:
             b1_info = PhaseB1Info(
                 frame_seq=frame_seq,
@@ -322,10 +337,11 @@ def run_can_simulation_v2(
                 prefix_5=payload_bytes[:5],
             )
             b1_out = policy.on_phase_b1(b1_info)
+            effective_b1_exec_ns = b1_out.exec_ns + phase_a_overflow_ns
 
-        # Enforce physical D4 code budget
+        # Enforce physical D4 code budget (including any physical Phase A spillover!)
         b1_dec = b1_out.decision
-        if b1_dec == Decision.BLOCK_D4 and b1_out.exec_ns > cfg.code_budget_d4_ns:
+        if b1_dec == Decision.BLOCK_D4 and effective_b1_exec_ns > cfg.code_budget_d4_ns:
             deadline_misses_d4 += 1
             b1_dec = Decision.ALLOW  # Missed wire deadline -> cannot inject Error Flag at D4
 
@@ -476,11 +492,18 @@ def run_can_simulation_v2(
     atk_blocked_d7 = 0
     atk_dropped_bo = 0
 
+    ep_tot: Dict[int, int] = defaultdict(int)
+    ep_prev: Dict[int, int] = defaultdict(int)
     for i in np.flatnonzero(attack_mask):
         idx = int(i)
+        ep_k = int(grp_arr[idx])
         delivered = orig_ever_delivered[idx] == 1
         blocked = orig_ever_blocked_pre_eof[idx] == 1
         dropped = orig_dropped_bus_off[idx] == 1
+        if ep_k > 0:
+            ep_tot[ep_k] += 1
+            if not delivered and (blocked or dropped):
+                ep_prev[ep_k] += 1
         if delivered:
             atk_delivered += 1
         elif blocked:
@@ -580,6 +603,12 @@ def run_can_simulation_v2(
         stage2_dispatches=int(pc.get("stage2_dispatches", 0)),
         stage2_queue_drops=int(pc.get("stage2_queue_drops", 0)),
         late_s2_state_skips=int(pc.get("late_s2_state_skips", 0)),
+        deadline_misses_phase_a=deadline_misses_phase_a,
+        episode_prevention_rates={
+            int(ep_k): round(ep_prev[ep_k] / float(tot_k), 6)
+            for ep_k, tot_k in sorted(ep_tot.items())
+            if tot_k > 0
+        },
     )
 
 

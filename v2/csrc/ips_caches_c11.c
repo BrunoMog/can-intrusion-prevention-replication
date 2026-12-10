@@ -988,6 +988,10 @@ void ips_c11_t2_set_pending_count(IpsC11State *st, uint32_t id_slot, uint16_t pe
     tb->write_idx = (uint8_t)(prev & 0x03u);
 }
 
+int ips_c11_may_admit_block_prefix_fn(uint16_t src_mask) {
+    return ips_c11_may_admit_block_prefix(src_mask);
+}
+
 /* ============================================================================
  * Nanosecond Lookup Microbenchmark (CLOCK_MONOTONIC_RAW)
  * ============================================================================ */
