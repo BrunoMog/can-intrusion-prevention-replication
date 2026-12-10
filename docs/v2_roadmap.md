@@ -2,7 +2,7 @@
 
 **Branch:** `v2-research`  
 **Base congelada (`v1.0`):** branch `main` (commit `c20022d` — entrega final da disciplina CIN0114, relatório IEEEtran de 15 páginas + replicação `Car-Hacking` e `Speedometer` + PoC 3-threads em C/Python com Dual-Cache e simulador cronológico CAN 2.0A).  
-**Status atual:** Revisão bibliográfica formal pós-2021 concluída (`docs/revisao_bibliografica_can_ips.md`, incluindo análise integral de Liu *et al.*, 2025); pronto para abrir a discussão das novas ideias do **Eixo 2 (sequência temporal)**.
+**Status atual:** Revisão bibliográfica formal pós-2021 (`docs/revisao_bibliografica_can_ips.md`) e especificação matemática/arquitetural completa (`docs/v2_arquitetura_matematica.md`, cobrindo Níveis 0–3, quantização inteira, `Dual-Cache` particionada causal e *ID-Triggered KV-Cached Cross-ID Micro-Attention*) consolidadas; pronto para iniciar os experimentos da `v2.0`.
 
 ---
 
