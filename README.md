@@ -1,12 +1,12 @@
 # CAN-IPS: Prevenção de Intrusão Pré-EOF para Barramentos CAN 2.0A (`v1.0` + `v2.0`)
 
-[![CI](https://github.com/BrunoMog/can-intrusion-prevention-replication/actions/workflows/ci.yml/badge.svg?branch=v2-research)](https://github.com/BrunoMog/can-intrusion-prevention-replication/actions/workflows/ci.yml)
+[![CI](https://github.com/BrunoMog/can-intrusion-prevention-replication/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/BrunoMog/can-intrusion-prevention-replication/actions/workflows/ci.yml)
 [![C11 Lock-Free](https://img.shields.io/badge/C11-TSan%20%2F%20ASan%206%2F6-brightgreen.svg)](v2/results/tsan_asan_report.json)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Institution: UFPE / CIn](https://img.shields.io/badge/Institution-UFPE%20%2F%20CIn-red.svg)](https://www.cin.ufpe.br/)
 
-Este repositório reúne a **replicação metodológica (`v1.0`, congelada em `main`)** e a **extensão científica de pesquisa (`v2.0`, congelada em `v2-research`)** de um Sistema de Prevenção de Intrusão (IPS) ativo pré-EOF para barramentos automotivos CAN 2.0A (`500 kbps`), partindo do trabalho:
+Este repositório reúne a **replicação metodológica (`v1.0`, congelada na tag `v1.0`)** e a **extensão científica de pesquisa (`v2.0`, congelada em `main` / tag `v2.0`)** de um Sistema de Prevenção de Intrusão (IPS) ativo pré-EOF para barramentos automotivos CAN 2.0A (`500 kbps`), partindo do trabalho:
 
 > **"An Efficient Intrusion Prevention System for CAN: Hindering Cyber-Attacks With a Low-Cost Platform"**  
 > *Paulo Freitas de Araujo-Filho, Antônio J. Pinheiro, Georges Kaddoum, Divanilson R. Campelo, and Fabio L. Soares*  
@@ -18,7 +18,7 @@ Este repositório reúne a **replicação metodológica (`v1.0`, congelada em `m
 
 ## Autores
 
-* **Bruno Antonio dos Santos Bezerra** (`basb@cin.ufpe.br`) — `v1.0` e extensão científica `v2.0` (`v2-research`)
+* **Bruno Antonio dos Santos Bezerra** (`basb@cin.ufpe.br`) — `v1.0` e extensão científica `v2.0`
 * **Filipe Maciel Leicht** (`fml@cin.ufpe.br`) — `v1.0` (CIN0114 — CIn/UFPE)
 
 ---
@@ -37,8 +37,8 @@ Este repositório reúne a **replicação metodológica (`v1.0`, congelada em `m
 
 | Trilha / Branch | Escopo Principal | Status |
 | :--- | :--- | :--- |
-| **`v1.0` (`main`, commit `c20022d`)** | Replicação (`DLC = 8`, 16 modelos `OCSVM`/`iForest` em `Car-Hacking` + `Speedometer`), análise estatística exploratória, PoC 3-threads em C/Python (`poc_ips/`) e relatório IEEEtran de 15 páginas (`relatorio/`). | Congelada (intocada) |
-| **`v2.0` (`v2-research`, `v2/`)** | **3 Marcos validados por *gates*:** Caches C11 *lock-free* seguras ao sufixo + decisão em 3 zonas + anti-*latch-up* (**Marco 1**), preditor temporal intra-ID `AR(k=4)` `int16` (**Marco 2**), Micro-Atenção Cross-ID causal sobre `PerIdKVCache` (**Marco 3**, módulo opcional) e simulador CAN 2.0A com semântica física fiel. | **Congelada (auditada)** |
+| **`v1.0` (tag `v1.0`, commit `c20022d`)** | Replicação (`DLC = 8`, 16 modelos `OCSVM`/`iForest` em `Car-Hacking` + `Speedometer`), análise estatística exploratória, PoC 3-threads em C/Python (`poc_ips/`) e relatório IEEEtran de 15 páginas (`relatorio/`). | Congelada (tag `v1.0`) |
+| **`v2.0` (`main` / tag `v2.0`, `v2/`)** | **3 Marcos validados por *gates*:** Caches C11 *lock-free* seguras ao sufixo + decisão em 3 zonas + anti-*latch-up* (**Marco 1**), preditor temporal intra-ID `AR(k=4)` `int16` (**Marco 2**), Micro-Atenção Cross-ID causal sobre `PerIdKVCache` (**Marco 3**, módulo opcional) e simulador CAN 2.0A com semântica física fiel. | **Congelada (auditada)** |
 | **`v1.1` (futura — Hardware)** | Daemon integral em 3 *threads* C + captura bit a bit de `CAN_RX` e injeção direta de *Error Flag* em `CAN_TX` (`RP2040` PIO / MCU / FPGA, contornando a limitação pós-EOF do `MCP2515`). | Planejada |
 
 ---

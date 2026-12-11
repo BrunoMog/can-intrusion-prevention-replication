@@ -2,9 +2,9 @@ name: CAN-IPS v2.0 CI (C11 Sanitizers + Contract Tests)
 
 on:
   push:
-    branches: [main, v2-research]
+    branches: [main]
   pull_request:
-    branches: [main, v2-research]
+    branches: [main]
   workflow_dispatch:
 
 jobs:

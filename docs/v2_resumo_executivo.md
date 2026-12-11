@@ -1,8 +1,8 @@
 # Evolução do CAN-IPS (`v2.0`): Contexto Temporal Causal e Prevenção Ativa Pré-EOF sob Restrições Reais do Barramento
 
 **Autor:** Bruno Antonio dos Santos Bezerra (`basb@cin.ufpe.br`) — Centro de Informática (CIn), Universidade Federal de Pernambuco (UFPE)  
-**Repositório (`v2-research`):** <https://github.com/BrunoMog/can-intrusion-prevention-replication/tree/v2-research>  
-**Base congelada (`v1.0` em `main`):** Replicação metodológica e prova de conceito em dois estágios desenvolvida na disciplina CIN0114 a partir de *Araujo-Filho et al.*, *"An Efficient Intrusion Prevention System for CAN: Hindering Cyber-Attacks With a Low-Cost Platform"*, IEEE Access, 2021 ([DOI: 10.1109/ACCESS.2021.3136147](https://doi.org/10.1109/ACCESS.2021.3136147)).
+**Repositório (`main` / tag `v2.0`):** <https://github.com/BrunoMog/can-intrusion-prevention-replication>  
+**Base congelada (tag `v1.0`, commit `c20022d`):** Replicação metodológica e prova de conceito em dois estágios desenvolvida na disciplina CIN0114 a partir de *Araujo-Filho et al.*, *"An Efficient Intrusion Prevention System for CAN: Hindering Cyber-Attacks With a Low-Cost Platform"*, IEEE Access, 2021 ([DOI: 10.1109/ACCESS.2021.3136147](https://doi.org/10.1109/ACCESS.2021.3136147)).
 
 > **Como ler este documento:** este texto oferece uma visão conceitual e autocontida da pesquisa desenvolvida na versão `v2.0` do projeto. Equações detalhadas, estruturas de dados em linguagem C, parâmetros de calibração e relatórios numéricos completos estão organizados nos documentos técnicos referenciados ao final de cada seção.
 
