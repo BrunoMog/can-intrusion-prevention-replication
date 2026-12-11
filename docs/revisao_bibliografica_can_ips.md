@@ -103,6 +103,7 @@ Os avanços contra ataques que preservam valores individualmente válidos (o foc
 | **DriveShield** (2025) / **Koltai** (2024) | IDS | Não sup. (AAE / previsão+corr.) | Não (IDS passivo) | **Sim** (ataques furtivos) | CPU/GPU (escala ms–s) | Não | N/A (passivo) |
 | **ARGUS** (2026) | IPS | Seq. Transformer + *Conformal* | Simulado (escada 6 níveis) | **Sim** (janelas seq.) | Host Apple M (`~0,80 ms`/janela) | Não (em simulação) | **Sim** (*budget* α, mas sem TEC/Bus-Off) |
 | **Nosso Projeto (`v1.0`)** | IPS (PoC) | Não sup. (`iForest_5F` → `ID+8B`) | Simulado (*Error Flag* + *Dual-Cache*) | Não (próxima etapa) | C + Python *host* (`23–47 µs` E1) | Não | **Sim** (simulador CAN 2.0A `TEC`/Bus-Off) |
+| **Nosso Projeto (`v2.0`)** | IPS (PoC) | Não sup. (`iForest_5F` quant.) + `AR(k=4)` intra-ID + Atenção *Cross-ID* (opc.) | Simulado (Modos A/B + 3 caches pré-EOF `D4`/`D7`) | **Sim** (cadência `Δt`, intra-ID e *Cross-ID* causal) | Núcleos C11 + sim. Python (`P99` `5,8–15,1 µs` L0; `367 ns–2,15 µs` L3 Fase A; `< 480 KiB` RT) | Não (requer captura/injeção em bit na `v1.1`) | **Sim** (3 zonas, anti-*latch-up*, `TEC`/Bus-Off, `FFE` e `Disr1st`) |
 
 ---
 
