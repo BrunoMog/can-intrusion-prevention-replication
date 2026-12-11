@@ -1,17 +1,19 @@
 """Marco 3 — Level 3 Cross-ID Micro-Attention & Sparse Linear Engine, Trainer, and Calibrator.
 
-Implements Sections 2 and 3 of `docs/marco3_spec.md` with strict zero-leakage statistical separation:
-  - `B1_fit` (0..60% Bloco 1): normalization stats, partner graph selection, model training
-  - `B1_select` (60..80% Bloco 1): early stopping, Ridge lambda, circular block-shift permutation
-    control (`B=200`, `min_shift >= 5s`, `p_block < 0.01`), and `l3_active_mask` gating
-  - `B1_cal` (80..100% Bloco 1): independent robust residual scale `sigma_l3` and quantile floor
-  - `Bloco 2`: final chronological threshold calibration `max(Q_B1_cal, Q_Bloco2)`
+Implements Sections 2 and 3 of `docs/marco3_spec.md` with strict 4-way zero-reuse separation:
+  - `B1_fit`  (0..55% Bloco 1): normalization stats, partner graph selection, model training
+  - `B1_es`   (55..70% Bloco 1): early stopping, Ridge lambda, partner pruning & Pass-2 re-pruning
+  - `B1_gate` (70..90% Bloco 1): TOUCHED ONCE on frozen model for R^2 >= 0.70, circular block-shift
+    permutation (`B=2000`, `ceil`-enforced `effective_min_shift_s >= 5.0 s`), and global BH-FDR (`q=0.01`)
+  - `B1_cal`  (90..100% Bloco 1): independent robust residual scale `sigma_l3` and quantile floor
+  - `Bloco 2`: final chronological threshold calibration `max(Q_B1_cal, Q_Bloco2)` + stationarity check
   - `Bloco 3`: untouched blind test!
 """
 
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 import subprocess
 from dataclasses import dataclass, field
@@ -587,11 +589,15 @@ def circular_block_shift_test(
 
     dt_med_ns = float(np.median(np.diff(ts_ns))) if len(ts_ns) > 1 else 20_000_000.0
     dt_med_ns = max(dt_med_ns, 1_000_000.0)
-    shift_frames = max(1, int(round((min_shift_s * 1e9) / dt_med_ns)))
-    min_shift_satisfied = bool(shift_frames <= (n // 4))
+    # Use math.ceil so `shift_frames * dt_med_ns` strictly guarantees `>= min_shift_s` even for
+    # non-integer cadences (e.g., 12.49 ms), and verify the post-clamp effective duration directly.
+    shift_frames = max(1, int(math.ceil((min_shift_s * 1e9) / dt_med_ns)))
     min_shift = max(1, min(shift_frames, n // 4))
     hi_shift = max(min_shift + 1, n - min_shift)
     effective_min_shift_s = float(min_shift * dt_med_ns) * 1e-9
+    min_shift_satisfied = bool(
+        (shift_frames <= (n // 4)) and (effective_min_shift_s >= float(min_shift_s) - 1e-12)
+    )
 
     # Exact circular cross-correlation: cc[s] = dot(y, np.roll(yp, s))
     # Since ||y||^2 and ||roll(yp, s)||^2 are shift-invariant, R2_perm >= R2_obs <=> cc[s] >= cc[0]

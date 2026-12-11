@@ -349,6 +349,16 @@ class TestMarco3Contracts(unittest.TestCase):
         self.assertGreaterEqual(eff_s, 5.0)
         self.assertTrue(shift_ok)
 
+        # Non-integer cadence (12.49 ms -> 5.0s / 12.49ms = 400.32 -> ceil=401 -> 5.0085s >= 5.0s!)
+        t_nonint = np.arange(2000, dtype=np.int64) * 12_490_000
+        y_nonint = 80.0 + 40.0 * np.sin(np.linspace(0, 8 * np.pi, 2000))
+        _r2_ni, p_ni, eff_ni, ok_ni = circular_block_shift_test(
+            y_nonint, y_nonint + 0.5, t_nonint, n_perm=1000, min_shift_s=5.0, seed=42
+        )
+        self.assertTrue(ok_ni)
+        self.assertGreaterEqual(eff_ni, 5.0)
+        self.assertLess(p_ni, 0.002)
+
         # Short trace (4s total) MUST flag min_shift_satisfied == False for min_shift_s=5.0!
         _r2_s, _p_s, eff_short, ok_short = circular_block_shift_test(
             y_sig[:200], y_sig[:200] + 0.5, t_line[:200], n_perm=200, min_shift_s=5.0, seed=42
