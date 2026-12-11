@@ -115,6 +115,7 @@ A arquitetura da `v2.0` atingiu maturidade suficiente para ser **congelada sem a
 ---
 
 ### Mapa Rápido da Documentação Técnica
+* **Resumo executivo da primeira versão (`v1.0`):** [`docs/v1_resumo_executivo.md`](v1_resumo_executivo.md)
 * **Visão geral do repositório e comandos de execução:** [`README.md`](../README.md)
 * **Equações, estruturas C11 e análise de concorrência:** [`docs/v2_arquitetura_matematica.md`](v2_arquitetura_matematica.md)
 * **Especificação detalhada e contratos de teste do Marco 3:** [`docs/marco3_spec.md`](marco3_spec.md)

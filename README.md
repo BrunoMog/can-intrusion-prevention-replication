@@ -12,7 +12,7 @@ Este repositório reúne a **replicação metodológica (`v1.0`, congelada na ta
 > *Paulo Freitas de Araujo-Filho, Antônio J. Pinheiro, Georges Kaddoum, Divanilson R. Campelo, and Fabio L. Soares*  
 > **IEEE Access**, vol. 9, pp. 166855–166869, 2021 — DOI: [10.1109/ACCESS.2021.3136147](https://doi.org/10.1109/ACCESS.2021.3136147)
 
-> **Leitura rápida para pesquisadores/orientadores:** consulte o [**Resumo Executivo da Pesquisa `v2.0`**](docs/v2_resumo_executivo.md) (2 páginas com motivação, metodologia, resultados e limites explícitos).
+> **Leitura rápida para pesquisadores/orientadores:** consulte os resumos executivos separados por versão — [**Resumo Executivo `v1.0`**](docs/v1_resumo_executivo.md) (replicação, generalização e PoC *Dual-Cache*) e [**Resumo Executivo `v2.0`**](docs/v2_resumo_executivo.md) (contexto temporal causal, Marcos 1–3, resultados e limites).
 
 ---
 
@@ -54,7 +54,8 @@ A `v2.0` organiza a detecção e prevenção pré-EOF em **quatro fases causais 
 | **Marco 3** *(Auditado — `L3_ATTN` opcional)* | `PerIdKVCache` (`128` slots, *Triple Buffer* C11) + *Cross-ID Micro-Attention* (`L3_ATTN`) vs. `L3_ATTN_FIFO16` e `L3_LINEAR`; split 4-vias (`B1_fit/es/gate/cal`) + permutação circular (`B=2.000`, `ceil >= 5,0 s`) + `BH-FDR (q=0,01)`; suporte mínimo `min_valid_partners = 2` e escritor único T2 sobre o guarda. | **`PhaseAMiss = D4Miss = D7Miss = 0`** (`110/110` runs); **`11/11` controles M1/M2 com `0,000%` regressão**; `Speedometer`/`Fuzzing` com `cal_IDs = 0`; `Phase A P99 = 367 ns–2,15 µs` (`< 60 µs`), RAM L3 = `72,2 KiB` (`RT total < 480 KiB`); `OA Disr1st +0,083 p.p.`, `RC +0,000 p.p.`; ganho pareado positivo sob IC 95% hierárquico nos 2 veículos: **`RenaultClio +60,34 p.p.`** (`hier-CI [+28,32; +80,88]`) e **`OpelAstra +35,95 p.p.`** (`hier-CI [+14,18; +61,21]`; `+63,9 p.p.` em `0x0C9:D4`). Supera `FIFO-16` (`34×` OA / `4,2×` RC) e oferece compromisso muito superior ao `L3_LINEAR` (cuja maior prevenção pontual no `OpelAstra` custa `+11,03 p.p.` de disrupção benigna inicial). *(`passes_strict_gate = False` no critério fixo ≥ +50 p.p. simultâneo por `0x3F9:D3` ficar com `< 2` parceiros frescos.)* |
 
 **Documentação científica detalhada (`docs/`):**
-* [`docs/v2_resumo_executivo.md`](docs/v2_resumo_executivo.md) — Resumo executivo de 2 páginas (introdução, metodologia, resultados e limites)
+* [`docs/v1_resumo_executivo.md`](docs/v1_resumo_executivo.md) — Resumo executivo da `v1.0` (replicação `Car-Hacking` + `Speedometer`, PoC *Dual-Cache* e ponte para a `v2.0`)
+* [`docs/v2_resumo_executivo.md`](docs/v2_resumo_executivo.md) — Resumo executivo da `v2.0` (introdução conceitual, metodologia, resultados e próximos passos)
 * [`docs/v2_arquitetura_matematica.md`](docs/v2_arquitetura_matematica.md) — Equações completas, estruturas C11, concorrência e medições
 * [`docs/marco3_spec.md`](docs/marco3_spec.md) — Especificação *Contract-First* e matriz TDD (`T1–T11`) do Marco 3
 * [`docs/v2_roadmap.md`](docs/v2_roadmap.md) — Registro cronológico de execução, descobertas empíricas e limites residuais
@@ -67,7 +68,8 @@ A `v2.0` organiza a detecção e prevenção pré-EOF em **quatro fases causais 
 ```text
 projeto_CIN0114/
 ├── .github/workflows/ci.yml              # CI: build C11 + TSan/ASan (6/6) + contratos Python + integridade JSON
-├── docs/                                 # Especificações, revisão bibliográfica, roadmap e resumo executivo v2.0
+├── docs/                                 # Especificações, revisão bibliográfica, roadmap e resumos executivos v1.0/v2.0
+│   ├── v1_resumo_executivo.md
 │   ├── v2_resumo_executivo.md
 │   ├── v2_arquitetura_matematica.md
 │   ├── marco3_spec.md
