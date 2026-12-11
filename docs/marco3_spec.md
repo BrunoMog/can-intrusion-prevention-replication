@@ -16,15 +16,15 @@ Antes de especificar o Nível 3, executou-se uma sonda causal estritamente sobre
 **Definições matemáticas formais das métricas da Fase 0:**
 * **`P99` (em unidades de byte `[0..255]`):** quantil 99% do erro absoluto de predição causal pura (*somente parceiros*) no trecho *held-out* do Bloco 1:
 
-  $$
+  ```math
   \text{P99}(i, b) = Q_{0.99}\Big(\big|y_{i,t,b} - \hat{y}^{\text{cross}}_{i,t,b}\big|\Big)
-  $$
+  ```
 
-* **`Freeze-SNR` (adimensional):** razão entre o quantil 90% do resíduo sob congelamento sintético do sinal-alvo em seu valor inicial $y_{i,t_0,b}$ do trecho *held-out* (enquanto os parceiros evoluem naturalmente) e o piso de ruído normal `P99` (com piso numérico de `1,0` byte):
+* **`Freeze-SNR` (adimensional):** razão entre o quantil 90% do resíduo sob congelamento sintético do sinal-alvo em seu valor inicial $`y_{i,t_0,b}`$ do trecho *held-out* (enquanto os parceiros evoluem naturalmente) e o piso de ruído normal `P99` (com piso numérico de `1,0` byte):
 
-  $$
-  \text{Freeze-SNR}(i, b) = \frac{Q_{0.90}\Big(\big|y_{i,t_0,b} - \hat{y}^{\text{cross}}_{i,t,b}\big|\Big)}{\max\big(\text{P99}(i, b),\enspace 1{,}0\big)}
-  $$
+  ```math
+  \text{Freeze-SNR}(i, b) = \frac{Q_{0.90}\Big(\big|y_{i,t_0,b} - \hat{y}^{\text{cross}}_{i,t,b}\big|\Big)}{\max\big(\text{P99}(i, b),\; 1{,}0\big)}
+  ```
 
 | Dataset (Bloco 1) | IDs Ativos (≥ 200) | Sinais Prefixos Dinâmicos | `R²_val` ≥ 0,70 | `R²_val` ≥ 0,70 e Freeze-SNR ≥ 1,5 | Clusters Físicos Inter-ID Observados (Multicadência) |
 | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -36,7 +36,7 @@ Antes de especificar o Nível 3, executou-se uma sonda causal estritamente sobre
 **Conclusões de projeto derivadas da Fase 0:**
 1. **Veredito *GO* multi-veículo:** dois veículos reais independentes (`OpelAstra` e `RenaultClio`, já presentes em `datasets/data/`) têm clusters físicos inter-ID reais com alta relação sinal-ruído.
 2. **Habilitação seletiva obrigatória (`L3_calibrated` / `l3_active_mask`):** apenas uma fração dos IDs possui acoplamento inter-ID previsível (`6/35` no `OpelAstra`, `6/22` no `RenaultClio`, `0` em `Speedometer`/`Car-Hacking`); o Nível 3 **nunca** opera em IDs/bytes sem validação estatística rigorosa.
-3. **Esparsidade natural de parceiros:** a mediana de IDs parceiros com $|r| \ge 0{,}50$ é de `6,0` (`RenaultClio`) a `9,5` (`OpelAstra`), justificando $M_{\text{ctx}} \le 16$ sobre a tabela física completa `PerIdKVCache` (`M_max = 128` slots, sem *eviction* para IDs conhecidos).
+3. **Esparsidade natural de parceiros:** a mediana de IDs parceiros com $`|r| \ge 0{,}50`$ é de `6,0` (`RenaultClio`) a `9,5` (`OpelAstra`), justificando $`M_{\text{ctx}} \le 16`$ sobre a tabela física completa `PerIdKVCache` (`M_max = 128` slots, sem *eviction* para IDs conhecidos).
 
 ---
 
@@ -62,111 +62,120 @@ Sem alterar o particionamento global do projeto (`Bloco 1` ≤ `Bloco 2` ≤ `Bl
 | **`Bloco 3`** | Bloco 3 (teste cego) | Avaliação cega pareada (intocado durante todo o treino, seleção, validação e calibração). |
 
 **Critérios formais de seleção de parceiros e ativação de `l3_active_mask`:**
-1. **Parceiros candidatos $\mathcal{N}_i$ ($|\mathcal{N}_i| \le M_{\text{ctx}} = 16$, em `B1_fit` → `B1_es`):**
+1. **Parceiros candidatos** $`\mathcal{N}_i`$ ($`|\mathcal{N}_i| \le M_{\text{ctx}} = 16`$, em `B1_fit` → `B1_es`):
    * Exclui estritamente o próprio ID (`partner_slot != slot_i`).
-   * Exige fração de validade causal ($\Delta\tau \le T_{\max}(m)$) $\ge 80\%$ em `B1_fit`, com limite de frescor:
+   * Exige fração de validade causal ($`\Delta\tau \le T_{\max}(m)`$) `≥ 80%` em `B1_fit`, com limite de frescor:
 
-     $$
-     T_{\max}(m) = \min\Big(T_{\text{cap}},\enspace \max\big(T_{\min},\enspace \kappa \cdot \mu_{\Delta t, m}\big)\Big), \quad \kappa = 5,\enspace T_{\min} = 100\text{ ms},\enspace T_{\text{cap}} = 1000\text{ ms}
-     $$
+     ```math
+     T_{\max}(m) = \min\Big(T_{\text{cap}},\; \max\big(T_{\min},\; \kappa \cdot \mu_{\Delta t, m}\big)\Big), \quad \kappa = 5,\; T_{\min} = 100\,\text{ms},\; T_{\text{cap}} = 1000\,\text{ms}
+     ```
 
-   * Seleciona os até `16` IDs parceiros distintos com maior $\max_{b' \in \text{active}(m)} |r(x_{i,b}, x_{m,b'})| \ge 0{,}60$ em `B1_fit`, aplicando **poda de parceiros não-estacionários estritamente em `B1_es`** ($R^2_{\text{es}}(p) \ge 0{,}40$) e **re-poda Pass 1 → Pass 2 estritamente em `B1_fit -> B1_es`** antes de tocar `B1_gate`.
+   * Seleciona os até `16` IDs parceiros distintos com maior $`\max_{b' \in \text{active}(m)} |r(x_{i,b}, x_{m,b'})| \ge 0{,}60`$ em `B1_fit`, aplicando **poda de parceiros não-estacionários estritamente em `B1_es`** ($`R^2_{\text{es}}(p) \ge 0{,}40`$) e **re-poda Pass 1 → Pass 2 estritamente em `B1_fit -> B1_es`** antes de tocar `B1_gate`.
 2. **Controle global contra correlações espúrias por múltiplas comparações (uma única passagem em `B1_gate`):**
-   * Para cada par candidato `(ID i, byte b)`, após congelar o modelo final, aplica-se em `B1_gate` o **teste de permutação circular em blocos (*circular block shift*)** via correlação cruzada circular exata em $\mathcal{O}(n\log n)$: $B = 2.000$ deslocamentos circulares aleatórios determinísticos com deslocamento mínimo de `5,0 s` garantido por arredondamento para cima (`math.ceil`), registrando `effective_min_shift_s` e `min_shift_s_satisfied = (shift_frames <= n // 4) and (effective_min_shift_s >= 5.0)` no JSON de seleção (rejeitando qualquer byte onde `5,0 s` não seja estritamente atingido). *(Premissa declarada: `effective_min_shift_s = min_shift * dt_med_ns` assume cadência nominal aproximadamente regular dos IDs periódicos CAN; sob lacunas irregulares prolongadas, o deslocamento nominal em quadros pode diferir pontualmente do intervalo exato em relógio de parede.)*
-   * Sobre o conjunto completo de todas as $M$ hipóteses `(slot, byte)` testadas no veículo, aplica-se controle global **Benjamini-Hochberg FDR ($q = 0{,}01$)**, registrando `p_block`, `bh_fdr_q_adj`, `bh_fdr_pass` e `n_hypotheses_tested`. *(Nota metodológica: hipóteses entre bytes/IDs de um mesmo barramento podem exibir dependência estatística, e a garantia teórica clássica do BH-FDR pressupõe independência ou dependência positiva PRDS; na prática, todos os sinais ativados atingiram o piso `p_block = 0,0005`, passando inclusive sob correção conservadora de Bonferroni `0,0005 * M < 0,01`.)*
+   * Para cada par candidato `(ID i, byte b)`, após congelar o modelo final, aplica-se em `B1_gate` o **teste de permutação circular em blocos (*circular block shift*)** via correlação cruzada circular exata em `O(n log n)`: `B = 2.000` deslocamentos circulares aleatórios determinísticos com deslocamento mínimo de `5,0 s` garantido por arredondamento para cima (`math.ceil`), registrando `effective_min_shift_s` e `min_shift_s_satisfied = (shift_frames <= n // 4) and (effective_min_shift_s >= 5.0)` no JSON de seleção (rejeitando qualquer byte onde `5,0 s` não seja estritamente atingido). *(Premissa declarada: `effective_min_shift_s = min_shift * dt_med_ns` assume cadência nominal aproximadamente regular dos IDs periódicos CAN; sob lacunas irregulares prolongadas, o deslocamento nominal em quadros pode diferir pontualmente do intervalo exato em relógio de parede.)*
+   * Sobre o conjunto completo de todas as `M` hipóteses `(slot, byte)` testadas no veículo, aplica-se controle global **Benjamini-Hochberg FDR** (`q = 0,01`), registrando `p_block`, `bh_fdr_q_adj`, `bh_fdr_pass` e `n_hypotheses_tested`. *(Nota metodológica: hipóteses entre bytes/IDs de um mesmo barramento podem exibir dependência estatística, e a garantia teórica clássica do BH-FDR pressupõe independência ou dependência positiva PRDS; na prática, todos os sinais ativados atingiram o piso `p_block = 0,0005`, passando inclusive sob correção conservadora de Bonferroni `0,0005 * M < 0,01`.)*
 3. **Ativação de `l3_active_mask` (estritamente em `B1_gate` + guarda de estacionariedade no `Bloco 2`, independente de `B1_es` e `B1_cal`):**
-   * O bit $b \in \lbrace 0..4 \rbrace$ de `l3_active_mask(i)` é ativado (`1`) **se e somente se**:
+   * O bit `b ∈ {0..4}` de `l3_active_mask(i)` é ativado (`1`) **se e somente se**:
 
-     $$
-     R^2_{\text{gate}}(i, b) \ge 0{,}70 \enspace\land\enspace \text{min-shift-s-satisfied} \enspace\land\enspace \text{BH-FDR}_{q=0{,}01}(i, b) \enspace\land\enspace \text{span}_{\text{gate}}(i, b) \ge 10 \enspace\land\enspace Q_{0.99}^{\text{gate}}(|e|) \le 0{,}35 \cdot \text{span}_{\text{gate}}(i, b)
-     $$
+     ```math
+     \begin{aligned}
+     & R^2_{\text{gate}}(i, b) \ge 0{,}70 \;\land\; \text{min\_shift\_s\_satisfied} \;\land\; \text{BH-FDR}_{q=0{,}01}(i, b) \\
+     & \land\; \text{span}_{\text{gate}}(i, b) \ge 10 \;\land\; Q_{0.99}^{\text{gate}}(|e|) \le 0{,}35 \cdot \text{span}_{\text{gate}}(i, b)
+     \end{aligned}
+     ```
 
-     além do **guarda de estacionariedade no `Bloco 2`** (rejeitando bytes com deriva térmica/covariada monotônica onde $Q_{0.95}^{\text{Bloco 2}}(|e|) > 0{,}35 \cdot \text{span}_{\text{gate}}$ ou $R^2_{\text{Bloco 2}} < 0{,}50$ em trechos não-planos, sem jamais consultar o Bloco 3).
+     além do **guarda de estacionariedade no `Bloco 2`** (rejeitando bytes com deriva térmica/covariada monotônica onde $`Q_{0.95}^{\text{Bloco 2}}(|e|) > 0{,}35 \cdot \text{span}_{\text{gate}}`$ ou $`R^2_{\text{Bloco 2}} < 0{,}50`$ em trechos não-planos, sem jamais consultar o Bloco 3).
    * `L3_calibrated(i) = 1` se e somente se `l3_active_mask(i) != 0`.
 4. **Escala robusta e limiares calibrados (estritamente em `B1_cal` e `Bloco 2`, piso alinhado ao Marco 2):**
    * Escala por byte (em `B1_cal`):
 
-     $$
-     \sigma_{\text{L3}, i, b} = \max\Big(1{,}4826 \cdot \text{MAD}(|e_{\text{B1-cal}, i, b}|),\enspace 0{,}5 \cdot Q_{0.95}(|e_{\text{B1-cal}, i, b}|),\enspace 0{,}5\Big)
-     $$
+     ```math
+     \sigma_{\text{L3}, i, b} = \max\Big(1{,}4826 \cdot \text{MAD}(|e_{\text{B1-cal}, i, b}|),\; 0{,}5 \cdot Q_{0.95}(|e_{\text{B1-cal}, i, b}|),\; 0{,}5\Big)
+     ```
 
    * Escore padronizado no 5º byte (Fase B1):
 
-     $$
-     R_{\text{L3}}(i, t) = \max_{b \in \lbrace 0..4 \rbrace,\enspace b \in \text{l3-active-mask}(i)} \frac{|x_{i,t,b} - \hat{x}^{\text{L3}}_{i,t,b}|}{\sigma_{\text{L3}, i, b} + \epsilon_{\text{L3}}}, \quad \epsilon_{\text{L3}} = 0{,}5
-     $$
+     ```math
+     R_{\text{L3}}(i, t) = \max_{b \in \{0..4\},\; b \in \text{l3\_active\_mask}(i)} \frac{|x_{i,t,b} - \hat{x}^{\text{L3}}_{i,t,b}|}{\sigma_{\text{L3}, i, b} + \epsilon_{\text{L3}}}, \quad \epsilon_{\text{L3}} = 0{,}5
+     ```
 
-   * Limiares finais (`SOFT_SUSPECT` $\alpha_{\text{L3}} = 0{,}005$, Estágio 2 $\alpha_{\text{S2}} = 0{,}001$):
+   * Limiares finais (`SOFT_SUSPECT` $`\alpha_{\text{L3}} = 0{,}005`$, Estágio 2 $`\alpha_{\text{S2}} = 0{,}001`$):
 
-     $$
-     \tau_{\text{L3,soft}}(i) = \max\Big(Q_{0.995}^{\text{B1-cal}}(R_{\text{L3}}),\enspace Q_{0.995}^{\text{Bloco 2}}(R_{\text{L3}}),\enspace 2{,}0\Big)
-     $$
+     ```math
+     \tau_{\text{L3,soft}}(i) = \max\Big(Q_{0.995}^{\text{B1-cal}}(R_{\text{L3}}),\; Q_{0.995}^{\text{Bloco 2}}(R_{\text{L3}}),\; 2{,}0\Big)
+     ```
 
-     $$
-     \tau_{\text{L3,S2}}(i) = \max\Big(Q_{0.999}^{\text{B1-cal}}(R_{\text{L3}}),\enspace Q_{0.999}^{\text{Bloco 2}}(R_{\text{L3}}),\enspace \tau_{\text{L3,soft}}(i)\Big)
-     $$
+     ```math
+     \tau_{\text{L3,S2}}(i) = \max\Big(Q_{0.999}^{\text{B1-cal}}(R_{\text{L3}}),\; Q_{0.999}^{\text{Bloco 2}}(R_{\text{L3}}),\; \tau_{\text{L3,soft}}(i)\Big)
+     ```
 
 ### 2.2 Formulação e Treinamento Reproduzível da Variante Principal (`L3_ATTN`)
 
-Para um ID-alvo calibrado $i$ com até $K_i \le M_{\text{ctx}} = 16$ parceiros selecionados $\lbrace m_0, \dots, m_{K_i - 1} \rbrace$ e $H = 2$ cabeças ($d_k = 8$):
+Para um ID-alvo calibrado `i` com até $`K_i \le M_{\text{ctx}} = 16`$ parceiros selecionados $`\{m_0, \dots, m_{K_i - 1}\}`$ e `H = 2` cabeças (`d_k = 8`):
 
 1. **Pré-computação fora do caminho crítico (Thread 2, `Phase C`):**
-   * Ao fazer *commit* benigno confirmado do parceiro $m$, a Thread 2 calcula $\tilde{x}_m = (x_m - \mu_m) / \max(s_m, 1{,}0) \in \mathbb{R}^8$ e sua projeção de chave compartilhada $k_m = W_{K,\text{shared}} \tilde{x}_m + b_{K,\text{shared}} \in \mathbb{R}^{16}$, publicando ambos em `PerIdKvTripleBuf[m]`.
+   * Ao fazer *commit* benigno confirmado do parceiro `m`, a Thread 2 calcula $`\tilde{x}_m = (x_m - \mu_m) / \max(s_m, 1{,}0) \in \mathbb{R}^8`$ e sua projeção de chave compartilhada $`k_m = W_{K,\text{shared}} \tilde{x}_m + b_{K,\text{shared}} \in \mathbb{R}^{16}`$, publicando ambos em `PerIdKvTripleBuf[m]`.
 2. **Inferência na Fase A (`Thread 1`, janela `ID+DLC -> D4`, orçamento `60 µs`):**
-   * Para cada parceiro $p \in \lbrace 0, \dots, K_i - 1 \rbrace$ (slot `m = partner_slot[i][p]`):
+   * Para cada parceiro $`p \in \{0, \dots, K_i - 1\}`$ (slot `m = partner_slot[i][p]`):
      * Lê o *snapshot* *lock-free* de `PerIdKvTripleBuf[m]`, `suspect_masked[m]` (`acquire`) e `t1_local_suspect_until_ns[m]` (buffer privado da Thread 1).
      * Avalia a máscara causal e de integridade:
 
-       $$
-       \text{mask}(p) = \Big(\text{valid}_m = 1 \enspace\land\enspace \text{suspect-masked}_m = 0 \enspace\land\enspace t_{\text{now}} > \text{t1-local-suspect-until}_m \enspace\land\enspace \text{slot}_m.\text{frame-seq} < \text{seq}_t \enspace\land\enspace 0 \le \Delta\tau_{t,m} \le T_{\max}(m)\Big)
-       $$
+       ```math
+       \begin{aligned}
+       \text{mask}(p) = \Big(
+         & \text{valid}_m = 1 \;\land\; \text{suspect\_masked}_m = 0 \;\land\; t_{\text{now}} > \text{t1\_local\_suspect\_until}_m \\
+         & \land\; \text{slot}_m.\text{frame\_seq} < \text{seq}_t \;\land\; 0 \le \Delta\tau_{t,m} \le T_{\max}(m)
+       \Big)
+       \end{aligned}
+       ```
 
      * Se `valid_count == 0`: **NÃO executa `softmax`** (zero risco de `NaN`/`0/0`); retorna `L3_available = 0` e a decisão recai exclusivamente sobre os Níveis `0 + 1 + 2`.
-   * Para cada cabeça $h \in \lbrace 0, 1 \rbrace$ e parceiro válido $p$:
+   * Para cada cabeça `h ∈ {0, 1}` e parceiro válido `p`:
 
-     $$
-     e_{i,h,p} = \frac{q_{i,h}^\top k_{m,h}}{\sqrt{d_k}} + a_{i,h,p} - \gamma_{i,h} \cdot \log\left(1 + \frac{\Delta\tau_{t,m}}{\tau_0}\right), \quad \tau_0 = 10\text{ ms},\quad \gamma_{i,h} = \text{softplus}(\tilde{\gamma}_{i,h}) \ge 0
-     $$
+     ```math
+     e_{i,h,p} = \frac{q_{i,h}^\top k_{m,h}}{\sqrt{d_k}} + a_{i,h,p} - \gamma_{i,h} \cdot \log\left(1 + \frac{\Delta\tau_{t,m}}{\tau_0}\right), \quad \tau_0 = 10\,\text{ms},\quad \gamma_{i,h} = \text{softplus}(\tilde{\gamma}_{i,h}) \ge 0
+     ```
 
-     $$
-     \alpha_{i,h,p} = \frac{\exp(e_{i,h,p} - e_{\max})}{\sum_{p' : \text{mask}(p')} \exp(e_{i,h,p'} - e_{\max})}, \qquad v_{i,p} = W_{V,i,p}\thinspace\tilde{x}_m + b_{V,i,p} \in \mathbb{R}^5
-     $$
+     ```math
+     \alpha_{i,h,p} = \frac{\exp(e_{i,h,p} - e_{\max})}{\sum_{p' : \text{mask}(p')} \exp(e_{i,h,p'} - e_{\max})}, \qquad v_{i,p} = W_{V,i,p}\,\tilde{x}_m + b_{V,i,p} \in \mathbb{R}^5
+     ```
 
-   * Agregação entre cabeças com peso por byte $g_{i,b} = \sigma(\theta_{i,b}) \in (0, 1)$:
+   * Agregação entre cabeças com peso por byte $`g_{i,b} = \sigma(\theta_{i,b}) \in (0, 1)`$:
 
-     $$
-     \hat{x}^{\text{L3}}_{i,t,b} = g_{i,b} \sum_{p} \alpha_{i,0,p}\thinspace v_{i,p,b} + (1 - g_{i,b}) \sum_{p} \alpha_{i,1,p}\thinspace v_{i,p,b}
-     $$
+     ```math
+     \hat{x}^{\text{L3}}_{i,t,b} = g_{i,b} \sum_{p} \alpha_{i,0,p}\, v_{i,p,b} + (1 - g_{i,b}) \sum_{p} \alpha_{i,1,p}\, v_{i,p,b}
+     ```
+
 3. **Especificação Completa e Reproduzível do Treinamento (NumPy puro, determinístico):**
    * **Semente única:** `rng = np.random.default_rng(42)` em todas as inicializações, embaralhamentos de mini-batches e máscaras de dropout.
    * **Inicialização exata:**
-     * $W_{V,i,p} \in \mathbb{R}^{5 \times 8}, b_{V,i,p} \in \mathbb{R}^5$: solução fechada Ridge ($\lambda_{\text{init}} = 10{,}0$) por parceiro individual $p$ sobre amostras válidas de `B1_fit`.
-     * $W_{K,\text{shared}} \in \mathbb{R}^{16 \times 8} \sim \mathcal{N}(0, 0{,}1^2)$, $b_{K,\text{shared}} = \mathbf{0}$; $q_{i,h} \in \mathbb{R}^{8} \sim \mathcal{N}(0, 0{,}1^2)$; $a_{i,h,p}$ inicializado pelo *prior* log-precisão do Ridge em `B1_fit` ($a_{i,h,p} = -0{,}5\log(\text{nMSE}_{i,p} + 0{,}02)$ centralizado pelo máximo); $\theta_{i,b} = 0$ ($g_{i,b} = 0{,}5$); $\tilde{\gamma}_{i,h} = -1{,}0$ ($\gamma_{i,h} = \log(1 + e^{-1}) \approx 0{,}3133 > 0$).
+     * $`W_{V,i,p} \in \mathbb{R}^{5 \times 8}`$, $`b_{V,i,p} \in \mathbb{R}^5`$: solução fechada Ridge ($`\lambda_{\text{init}} = 10{,}0`$) por parceiro individual `p` sobre amostras válidas de `B1_fit`.
+     * $`W_{K,\text{shared}} \in \mathbb{R}^{16 \times 8} \sim \mathcal{N}(0, 0{,}1^2)`$, $`b_{K,\text{shared}} = \mathbf{0}`$; $`q_{i,h} \in \mathbb{R}^{8} \sim \mathcal{N}(0, 0{,}1^2)`$; $`a_{i,h,p}`$ inicializado pelo *prior* log-precisão do Ridge em `B1_fit` ($`a_{i,h,p} = -0{,}5\log(\text{nMSE}_{i,p} + 0{,}02)`$ centralizado pelo máximo); $`\theta_{i,b} = 0`$ ($`g_{i,b} = 0{,}5`$); $`\tilde{\gamma}_{i,h} = -1{,}0`$ ($`\gamma_{i,h} = \log(1 + e^{-1}) \approx 0{,}3133 > 0`$).
    * **Função objetivo (agregação balanceada entre IDs e bytes ativos):**
-     * Seja $B_i \subseteq \lbrace 0..4 \rbrace$ o conjunto de bytes candidatos (`SMOOTH`/`WRAP` com `span >= 10, std >= 2` em `B1_fit`) e $\sigma_{0,i,b} = \max(\text{std}_{\text{B1-fit}}(x_{i,b}), 1{,}0)$.
-     * Para cada mini-batch $S_i$ do ID $i$:
+     * Seja $`B_i \subseteq \{0..4\}`$ o conjunto de bytes candidatos (`SMOOTH`/`WRAP` com `span >= 10, std >= 2` em `B1_fit`) e $`\sigma_{0,i,b} = \max(\text{std}_{\text{B1-fit}}(x_{i,b}), 1{,}0)`$.
+     * Para cada mini-batch $`S_i`$ do ID `i`:
 
-       $$
-       \mathcal{L}_i(\Theta) = \frac{1}{|S_i|} \sum_{t \in S_i} \frac{1}{|B_i|} \sum_{b \in B_i} \left(\frac{\hat{x}^{\text{L3}}_{i,t,b} - x_{i,t,b}}{\sigma_{0,i,b}}\right)^2 + \lambda_{L2} \big(\lVert W_{K,\text{shared}} \rVert_F^2 + \lVert q_i \rVert_F^2 + \lVert W_{V,i} \rVert_F^2\big)
-       $$
+       ```math
+       \mathcal{L}_i(\Theta) = \frac{1}{|S_i|} \sum_{t \in S_i} \frac{1}{|B_i|} \sum_{b \in B_i} \left(\frac{\hat{x}^{\text{L3}}_{i,t,b} - x_{i,t,b}}{\sigma_{0,i,b}}\right)^2 + \lambda_{L2} \big(\|W_{K,\text{shared}}\|_F^2 + \|q_i\|_F^2 + \|W_{V,i}\|_F^2\big)
+       ```
 
-     * A perda global por época é a média uniforme sobre os IDs candidatos: $\mathcal{L} = \frac{1}{|\mathcal{I}|}\sum_{i \in \mathcal{I}} \mathcal{L}_i$ (evitando que IDs de `12,5 ms` dominem IDs de `250 ms` no gradiente de $W_{K,\text{shared}}$!).
+     * A perda global por época é a média uniforme sobre os IDs candidatos: $`\mathcal{L} = \frac{1}{|\mathcal{I}|}\sum_{i \in \mathcal{I}} \mathcal{L}_i`$ (evitando que IDs de `12,5 ms` dominem IDs de `250 ms` no gradiente de $`W_{K,\text{shared}}`$!).
    * **Otimizador Adam e parada antecipada:**
-     * `lr = 3e-3`, `beta1 = 0.9`, `beta2 = 0.999`, `eps = 1e-8`, `lambda_L2 = 1e-4`, `batch_size = 256` por ID, `max_epochs = 60`, `early_stopping_patience = 8` monitorando $\mathcal{L}_{\text{B1-es}}$ (restaurando o melhor checkpoint de `B1_es`, sem jamais tocar `B1_gate`).
-   * **Restrição $\gamma_{i,h} \ge 0$:** otimiza-se $\tilde{\gamma}_{i,h} \in \mathbb{R}$ irrestrito; na inferência e no gradiente utiliza-se $\gamma_{i,h} = \text{softplus}(\tilde{\gamma}_{i,h}) = \log(1 + e^{\tilde{\gamma}_{i,h}})$, garantindo monotonicidade de decaimento com a idade $\Delta\tau_{t,m}$.
+     * `lr = 3e-3`, `beta1 = 0.9`, `beta2 = 0.999`, `eps = 1e-8`, `lambda_L2 = 1e-4`, `batch_size = 256` por ID, `max_epochs = 60`, `early_stopping_patience = 8` monitorando $`\mathcal{L}_{\text{B1-es}}`$ (restaurando o melhor checkpoint de `B1_es`, sem jamais tocar `B1_gate`).
+   * **Restrição** $`\gamma_{i,h} \ge 0`$: otimiza-se $`\tilde{\gamma}_{i,h} \in \mathbb{R}`$ irrestrito; na inferência e no gradiente utiliza-se $`\gamma_{i,h} = \text{softplus}(\tilde{\gamma}_{i,h}) = \log(1 + e^{\tilde{\gamma}_{i,h}})`$, garantindo monotonicidade de decaimento com a idade $`\Delta\tau_{t,m}`$.
    * **Mecânica exata do *Partner Dropout* (`p_drop = 0.15`):**
      * Aplicado **somente** durante os passos de treino em `B1_fit` (desligado em `B1_es`, `B1_gate`, `B1_cal`, Bloco 2 e Bloco 3).
      * Amostrado **independentemente por `(amostra, parceiro)` e reamostrado a cada época** (`drop ~ Bernoulli(0.15)`).
      * **Guarda de sobrevida:** se em uma amostra todos os parceiros originalmente válidos forem sorteados para descarte, reativa-se uniformemente ao acaso exatamente `1` parceiro originalmente válido (impedindo perda indefinida durante o treino).
-     * Parceiros descartados recebem $e_{i,h,p} = -\infty$ antes do `softmax`, de modo que a renormalização $\sum_p \alpha_{i,h,p} = 1$ ocorre automaticamente sobre os parceiros remanescentes.
+     * Parceiros descartados recebem $`e_{i,h,p} = -\infty`$ antes do `softmax`, de modo que a renormalização $`\sum_p \alpha_{i,h,p} = 1`$ ocorre automaticamente sobre os parceiros remanescentes.
 4. **Contabilização completa do custo da Fase A (critério = medição real em C):**
    * O tempo medido em C via `CLOCK_MONOTONIC_RAW` envolvendo integralmente `level3_eval_phase_a()` inclui **todos** os componentes do caminho crítico: (i) até 16 leituras de `PerIdKvTripleBuf` (cargas atômicas `acquire` de `ready_idx` e atualização de `read_idx`), (ii) até 16 cargas atômicas `acquire` de `suspect_masked` e comparação contra `t1_local_suspect_until_ns`, (iii) verificações de causalidade (`frame_seq < seq_t`) e idade (`0 <= age <= T_max[m]`), (iv) produtos escalares `q · k`, chamadas `log1pf` e `expf` + normalização `softmax`, (v) projeções de valor `W_V * x_norm + b_V` para os parceiros válidos e (vi) combinação final entre cabeças.
    * A aprovação temporal depende **exclusivamente da medição real em C (`P50/P95/P99/P99.9/Max`)**, nunca de estimativas analíticas de FLOPs.
 
 ### 2.3 Variantes Comparativas (`L3_ATTN_FIFO16` e `L3_LINEAR`)
 
-* **`L3_ATTN_FIFO16`:** usa exatamente os mesmos pesos treinados de `L3_ATTN`, porém consulta um anel global FIFO-16 dos últimos `16` quadros benignos confirmados no barramento (se $m \in \mathcal{N}_i$ foi expulso do FIFO-16 por IDs mais rápidos, entra como `mask(p) = 0`).
-* **`L3_LINEAR` (*Baseline* Esparso Linear / Ridge):** lê os mesmos $K_i \le 16$ parceiros de `PerIdKVCache` sob a mesma máscara causal (`frame_seq < seq_t`, `age <= T_max`, `!suspect_masked`, fallback em `valid_count == 0`), concatenando $\tilde{x}_{m_p} \in \mathbb{R}^8$ (substituindo por `0.0` = média do Bloco 1 se um parceiro específico expirar) e aplicando $\hat{x}^{\text{lin}}_{i,t} = W_{\text{lin},i}\thinspace\tilde{X}_{\mathcal{N}_i} + b_{\text{lin},i} \in \mathbb{R}^5$, com $\lambda \in \lbrace 0{,}1, 1, 10, 100, 1000 \rbrace$ selecionado por byte estritamente em `B1_es` (e ativação validada uma única vez em `B1_gate`).
+* **`L3_ATTN_FIFO16`:** usa exatamente os mesmos pesos treinados de `L3_ATTN`, porém consulta um anel global FIFO-16 dos últimos `16` quadros benignos confirmados no barramento (se $`m \in \mathcal{N}_i`$ foi expulso do FIFO-16 por IDs mais rápidos, entra como `mask(p) = 0`).
+* **`L3_LINEAR` (*Baseline* Esparso Linear / Ridge):** lê os mesmos $`K_i \le 16`$ parceiros de `PerIdKVCache` sob a mesma máscara causal (`frame_seq < seq_t`, `age <= T_max`, `!suspect_masked`, fallback em `valid_count == 0`), concatenando $`\tilde{x}_{m_p} \in \mathbb{R}^8`$ (substituindo por `0.0` = média do Bloco 1 se um parceiro específico expirar) e aplicando $`\hat{x}^{\text{lin}}_{i,t} = W_{\text{lin},i}\,\tilde{X}_{\mathcal{N}_i} + b_{\text{lin},i} \in \mathbb{R}^5`$, com `λ ∈ {0,1, 1, 10, 100, 1000}` selecionado por byte estritamente em `B1_es` (e ativação validada uma única vez em `B1_gate`).
 
 ---
 
@@ -236,12 +245,12 @@ typedef struct {
     * Ao concluir um veredito benigno do Estágio 2 (com *commit* benigno confirmado de `slot` sem guarda ativo) ou ao expirar o TTL do guarda sem nova suspeita, a Thread 2 grava `suspect_masked[slot] = 0` (`release`).
   * **Cobertura da micro-janela T1 → T2 (sem múltiplos escritores):**
     * Exatamente no padrão de `T1LocalQuarantine` (Marco 1), a Thread 1 mantém o array local privado `uint64_t t1_local_suspect_until_ns[128]` (`1 KiB`, **nunca acessado por Thread 2 ou Thread 3**).
-    * No instante em que a Thread 1 gera `SOFT_SUSPECT` por `L2`/`L3` no slot $s$, grava localmente `t1_local_suspect_until_ns[s] = ts_ns + 2_000_000` (`2 ms`, cobrindo a latência do anel T1 → T2 até a Thread 2 publicar `suspect_masked[s] = 1`). Se o próximo quadro daquele ID passar limpo em `ALLOW`, a Thread 1 zera `t1_local_suspect_until_ns[s] = 0`.
-    * Na Fase A de qualquer outro ID, o parceiro $m$ é mascarado se `atomic_load_explicit(&suspect_masked[m], acquire) != 0 || t_now <= t1_local_suspect_until_ns[m]`.
+    * No instante em que a Thread 1 gera `SOFT_SUSPECT` por `L2`/`L3` no slot `s`, grava localmente `t1_local_suspect_until_ns[s] = ts_ns + 2_000_000` (`2 ms`, cobrindo a latência do anel T1 → T2 até a Thread 2 publicar `suspect_masked[s] = 1`). Se o próximo quadro daquele ID passar limpo em `ALLOW`, a Thread 1 zera `t1_local_suspect_until_ns[s] = 0`.
+    * Na Fase A de qualquer outro ID, o parceiro `m` é mascarado se `atomic_load_explicit(&suspect_masked[m], acquire) != 0 || t_now <= t1_local_suspect_until_ns[m]`.
     * Resultado: **escritor único preservado**, **zero janela de corrida T1 → T2**, e **recuperação determinística** quando uma suspeita isolada não é confirmada pelo Estágio 2 (validado pelo teste **T6b**).
 
 * **Contrato de Imutabilidade do `L3CausalSnapshot` no Estágio 2:**
-  * **Dados capturados no despacho (Thread 1 → fila $Q_{\max}$):** exatamente os 6 campos de `L3CausalSnapshot` (`frame_seq`, `can_id`, `l3_available`, `valid_partners_count`, `pred_l3[5]`, `r_l3_prefix`).
+  * **Dados capturados no despacho (Thread 1 → fila `Q_max`):** exatamente os 6 campos de `L3CausalSnapshot` (`frame_seq`, `can_id`, `l3_available`, `valid_partners_count`, `pred_l3[5]`, `r_l3_prefix`).
   * **Parâmetros estáticos somente-leitura consultáveis pelo Estágio 2:** `l3_active_mask`, `sigma_l3[5]`, `tau_l3_soft`, `tau_l3_s2`, `mu_dt_ns` (congelados após calibração offline).
   * **Proibição explícita:** `Worker_Stage2` está **estritamente proibido** de consultar `PerIdKVCache`, `PerIdKvTripleBuf`, `L3Fifo16Ring` ou `suspect_masked` durante `eval_one()`. Todo veredito Cross-ID do Estágio 2 depende exclusivamente do `L3CausalSnapshot` imutável daquele `frame_seq` (verificado pelo teste bloqueante **T8**).
 
@@ -263,27 +272,27 @@ typedef struct {
 
 1. **Fase A (`on_phase_a`):** se `L3_calibrated(cid) == 1`, executa `level3_eval_phase_a()` em C (amostrador real `CLOCK_MONOTONIC_RAW` por variante) e grava `(l3_available, pred_l3[5], valid_partners)` no estado privado da Thread 1.
 2. **Fase B1 (`on_phase_b1`, após `D4`):**
-   * Calcula $R_{\text{L3}}$ em C ($\mathcal{O}(1)$) sobre `l3_active_mask`.
+   * Calcula `R_L3` em C (`O(1)`) sobre `l3_active_mask`.
    * **Anti-*Latch-Up* absoluto:** `R_L3 > tau_L3_soft` **nunca** dispara `BLOCK_D4` no 1º quadro.
    * **Guarda de Suporte Mínimo de Parceiros (`valid_partners_count >= 2`, *Anti-Empate 1-contra-1*):** tanto a sinalização de `SOFT_SUSPECT` (`SRC_R_L3`) / `suspect_masked` na Fase B1 quanto a confirmação `S2_L3_CROSSID` e o bloqueio `L3_CROSSID_GUARD_BLOCK` exigem **pelo menos `2` parceiros válidos simultaneamente frescos** (`min_valid_partners = 2`). Em um empate `1-contra-1` (`valid_partners_count == 1`), a divergência é contabilizada apenas em telemetria (`l3_low_support_suppressed` / `S2_L3_INSUFFICIENT_SUPPORT`) sem mascarar nem derrubar parceiros saudáveis. *(Nota de escopo: trata-se de um requisito mínimo de disponibilidade de contexto para evitar inversão de culpa em empates `1-vs-1`, **não** de concordância/tolerância bizantina formal entre ECUs independentes.)*
    * **Guarda temporário com *gating* ao vivo e escritor único estrito da Thread 2:** a tabela `_id_l3_guard_until_ns` (versionada por `_id_l3_guard_gen`) é escrita **exclusivamente pela Thread 2** (`advance_time`). Na Fase B1, a Thread 1 apenas lê o estado publicado; se o guarda está ativo **E** o quadro atual ainda viola `R_L3 > tau_L3_soft` com suporte mínimo (`valid_partners_count >= 2`), dispara **`BLOCK_D4`** (`reason = "L3_CROSSID_GUARD_BLOCK"`) enfileirando um evento `REFRESH` T1→T2. No primeiro quadro benigno coerente (`R_L3 <= tau_L3_soft`), a Thread 1 suprime imediatamente o guarda em seu mapa privado `_t1_guard_healed_gen`, libera com **`ALLOW`** e envia um evento `HEAL` T1→T2 (autorrecuperação instantânea, zero *latch-up*, sem mutar estado da Thread 2). *(Nota de escopo: no simulador sequencial Python, essa fila é modelada como `List` Python; o transporte concorrente real via anel SPSC C11 limitado pertence à integração completa do daemon `v1.1`.)*
-   * Caso contrário (`R_L3 > tau_L3_soft` sem guarda), encaminha como **`SOFT_SUSPECT`** com `src_mask |= SRC_R_L3`, anexando o `L3CausalSnapshot` imutável ao job da fila $Q_{\max}$.
+   * Caso contrário (`R_L3 > tau_L3_soft` sem guarda), encaminha como **`SOFT_SUSPECT`** com `src_mask |= SRC_R_L3`, anexando o `L3CausalSnapshot` imutável ao job da fila `Q_max`.
 3. **Confirmação no Estágio 2 ortogonal e com janela adaptativa à cadência (evita sombreamento e expiração em IDs de `250 ms`!):**
    * O Estágio 2 executa `iForest_8B` + envelope + `AR8` **e, de forma ortogonal** (sempre que `SRC_R_L3` estiver ativo e não for `SRC_SHADOW_ADMIT`, mesmo quando o caminho estático/AR8 já tiver sinalizado `is_anom == 1` em outro byte não relacionado), executa o confirmador causal Cross-ID usando exclusivamente `L3CausalSnapshot`: se `l3_available == 1`, `valid_partners_count >= 2` e `r_l3_prefix > tau_l3_s2` (ou `r_l3_prefix > tau_l3_soft` sob confirmação `k_confirm = 2`), confirma `S2_L3_CROSSID` e contabiliza para o guarda Cross-ID sem jamais popular `Cache2_BLOCK_PREFIX` ou `Cache2_BLOCK_FULL` (`T5`).
    * **Janela dedicada de confirmação `k_confirm = 2` (substituindo a janela fixa do Marco 2 para o contador `_id_l3_confirm`):**
 
-     $$
-     \text{confirm-window-l3}(i) = \text{clip}\big(3{,}0 \cdot \mu_{\Delta t, i},\enspace 150\text{ ms},\enspace 1000\text{ ms}\big)
-     $$
+     ```math
+     \text{confirm\_window\_l3}(i) = \text{clip}\big(3{,}0 \cdot \mu_{\Delta t, i},\; 150\,\text{ms},\; 1000\,\text{ms}\big)
+     ```
 
      *(Ex.: `150 ms` para `0x0C9` `12,5 ms` e `0x354` `40 ms`; `750 ms` para `0x3F9` `250 ms`, garantindo que 2 quadros consecutivos suspeitos atinjam `k_confirm = 2` em qualquer cadência!)*
    * Ao atingir `k_confirm = 2` (somente para suspeitas da Fase B1 com `SRC_R_L3`, nunca `SRC_SHADOW_ADMIT`):
      * **NUNCA** insere em `Cache2_BLOCK_PREFIX` nem em `Cache2_BLOCK_FULL`;
      * Arma o guarda temporário por ID com TTL adaptativo à cadência:
 
-       $$
-       \text{TTL}_{\text{L3-guard}}(i) = \text{clip}\big(2{,}5 \cdot \mu_{\Delta t, i},\enspace 100\text{ ms},\enspace 650\text{ ms}\big)
-       $$
+       ```math
+       \text{TTL}_{\text{L3\_guard}}(i) = \text{clip}\big(2{,}5 \cdot \mu_{\Delta t, i},\; 100\,\text{ms},\; 650\,\text{ms}\big)
+       ```
 
        *(Piso de `100 ms` ≥ 2× o cooldown de `Bus-Off` de `50 ms` no CAN 2.0A, impedindo que o guarda expire durante a recuperação da ECU atacante sem risco de latch-up graças à autorrecuperação imediata quando `R_L3 <= tau_L3_soft`.)*
 4. **Atualização do `PerIdKVCache`:** estritamente em `_commit_benign_state` (quadros benignos confirmados, adiamento de `SRC_SHADOW_ADMIT`, monotonicidade estrita `seq > last_committed_seq`), atualizando `PerIdKvTripleBuf[slot]` e permitindo à Thread 2 limpar `suspect_masked[slot] = 0`.
@@ -300,13 +309,13 @@ typedef struct {
 
 ### 5.2 Especificação Causal dos 4 Injetores *Cross-ID* (Até `10` Bursts Independentes por Alvo)
 
-Todos os injetores atuam sobre o **Bloco 3 (Teste Cego)** com ECU atacante separada (`separate_attacker_ecu = True`), preservam rigorosamente a cadência nominal $\mu_{\Delta t}$ e os limites `[min, max]` do Bloco 1, e selecionam **até `10` bursts independentes espaçados por ≥ `500 ms`** (reportando o $N_{\text{bursts}}$ exato disponível em cada traço e os resultados por episódio):
+Todos os injetores atuam sobre o **Bloco 3 (Teste Cego)** com ECU atacante separada (`separate_attacker_ecu = True`), preservam rigorosamente a cadência nominal `μ_dt` e os limites `[min, max]` do Bloco 1, e selecionam **até `10` bursts independentes espaçados por ≥ `500 ms`** (reportando o `N_bursts` exato disponível em cada traço e os resultados por episódio):
 
 1. **`Plateau-Freeze Masquerade` (`inject_cross_id_plateau_freeze`):**
    * Congela **estritamente 1 byte de prefixo** (`0x0C9:D4`, `0x3F9:D3` no `OpelAstra`; `0x354:D0`, `0x29A:D0` no `RenaultClio`) no exato último valor benigno anterior ao início do burst durante `1,5–2,5 s`, preferencialmente em pontos de transição suave onde a velocidade local inicial é baixa (`|dx| <= 1` no quadro anterior, minimizando degrau inicial) enquanto o veículo acelera/desacelera nos segundos seguintes.
 2. **`Sub-Threshold Slow-Drift Masquerade` (`inject_cross_id_slow_drift`, estritamente causal):**
-   * Deriva **estritamente 1 byte de prefixo** em passos suaves de $\pm 1$ byte a cada `2–3` quadros (abaixo de $\tau_{\text{L2,soft}}$ do `AR4`), limitado ao intervalo `[min, max]` do Bloco 1.
-   * **Causalidade explícita do adversário:** a direção de deriva é escolhida **exclusivamente a partir do histórico passado disponível até o instante $t_0$ do início do burst** (`dir = -sign(x[t_0 - 1] - x[t_0 - 4])`, com fallback determinístico `+1` se a janela passada for plana, ou `+1`/`-1` em direção oposta à extremidade mais próxima do intervalo `[min, max]`) — **zero consulta a valores futuros da série**.
+   * Deriva **estritamente 1 byte de prefixo** em passos suaves de `±1` byte a cada `2–3` quadros (abaixo de `τ_L2_soft` do `AR4`), limitado ao intervalo `[min, max]` do Bloco 1.
+   * **Causalidade explícita do adversário:** a direção de deriva é escolhida **exclusivamente a partir do histórico passado disponível até o instante `t_0` do início do burst** (`dir = -sign(x[t_0 - 1] - x[t_0 - 4])`, com fallback determinístico `+1` se a janela passada for plana, ou `+1`/`-1` em direção oposta à extremidade mais próxima do intervalo `[min, max]`) — **zero consulta a valores futuros da série**.
 3. **`Cross-ID Contradictory Replay` (`inject_cross_id_contradictory_replay`, estritamente 1 byte-alvo):**
    * Substitui **estritamente o 1 byte-alvo** (preservando os demais 7 bytes do quadro intactos para isolar o efeito Cross-ID de artefatos intra-ID do `AR4`/`iForest_8B`) por um trecho suave real de outro regime de condução do mesmo ID, aplicando uma **rampa linear suave de `3` quadros na entrada** para eliminar salto de fronteira intra-ID.
 4. **`Partner-Silence / Suspension Stress Test` (`inject_partner_silence_stress`):**
@@ -349,17 +358,17 @@ Implementados em **`v2/test_marco3_contracts.py`** (integrado ao `v2/run_all_tes
 Para eliminar qualquer artefato de amostragem ou seleção de episódios:
 * Todas as variantes (`Marco2_AR4_i16_k2`, `L3_ATTN`, `L3_ATTN_FIFO16`, `L3_LINEAR`) executam sobre **exatamente os mesmos traços cronológicos, mesmos episódios injetados, mesma `SimConfig` e mesmas sementes**.
 * Reportam-se separadamente por **veículo (`OpelAstra`, `RenaultClio`, `Speedometer`, `Car-Hacking`), alvo e injetor**:
-  * Diferença pareada de prevenção integrada $\Delta\text{Prev}$ (em pontos percentuais, sobre os mesmos episódios) acompanhada de **intervalo de confiança bootstrap pareado de 95%** (`2.000` reamostragens sobre episódios);
-  * Diferença pareada de disrupção benigna $\Delta\text{Disr1st}$ e $\Delta\text{PermLoss}$ calculadas **exatamente sobre os mesmos quadros benignos**;
+  * Diferença pareada de prevenção integrada `ΔPrev` (em pontos percentuais, sobre os mesmos episódios) acompanhada de **intervalo de confiança bootstrap pareado de 95%** (`2.000` reamostragens sobre episódios);
+  * Diferença pareada de disrupção benigna `ΔDisr1st` e `ΔPermLoss` calculadas **exatamente sobre os mesmos quadros benignos**;
   * Distribuições de latência medidas em C (`P50`, `P95`, `P99`, `P99.9`, `Max`) para `L3 Phase A` (por variante), `L3 Phase B1` e `L3 Phase C`, além do *breakdown* completo de memória C (`rt_path_c_bytes` + `stage2_async_c_bytes`, `python_runtime_excluded = true`).
 
 ### 7.2 Critérios Objetivos de Aprovação (*Gate* do Marco 3)
 
 O Marco 3 é tratado estritamente como **hipótese experimental independente**:
 1. **Critérios para integração na arquitetura recomendada (`v2.0` final):**
-   * **Tempo real C:** `PhaseAMiss = 0`, `D4Miss = 0` e `D7Miss = 0` em todas as execuções; `L3 Phase A P99` abaixo de `60 µs`; RAM RT C adicional `< 250 KB`.
-   * **Ganho pareado comprovado sobre o piso do Passo 3a:** ganho líquido expressivo ($\Delta\text{Prev} \ge +50$ p.p. nos ataques validados como cegos ao Marco 2 no Passo 3a) em **ambos os veículos independentes** (`OpelAstra` e `RenaultClio`).
-   * **Disponibilidade e não-regressão:** $\Delta\text{Disr1st} \le +0{,}15$ p.p. em `OpelAstra_benign` e `RenaultClio_benign`, `0` regressão em `Speedometer`/`Car-Hacking` (`num_l3_calibrated == 0`), e preservação da eficácia dos Marcos 1 e 2.
+   * **Tempo real C:** `PhaseAMiss = 0`, `D4Miss = 0` e `D7Miss = 0` em todas as execuções; `L3 Phase A P99` abaixo de `60 µs`; RAM RT C adicional `< 250 KiB`.
+   * **Ganho pareado comprovado sobre o piso do Passo 3a:** ganho líquido expressivo (`ΔPrev ≥ +50 p.p.` nos ataques validados como cegos ao Marco 2 no Passo 3a) em **ambos os veículos independentes** (`OpelAstra` e `RenaultClio`).
+   * **Disponibilidade e não-regressão:** `ΔDisr1st ≤ +0,15 p.p.` em `OpelAstra_benign` e `RenaultClio_benign`, `0` regressão em `Speedometer`/`Car-Hacking` (`num_l3_calibrated == 0`), e preservação da eficácia dos Marcos 1 e 2.
    * **Seleção honesta da arquitetura vencedora:** se **`L3_LINEAR`** empatar ou superar **`L3_ATTN`** (inclusive em `Partner-Silence`) com menor custo em C, **`L3_LINEAR`** será declarado vencedor e `L3_ATTN`/`L3_ATTN_FIFO16` serão documentados como ablação; se nenhum modelo cumprir os requisitos, o Marco 3 será registrado como estudo negativo rigoroso.
 2. **Fronteiras explícitas de escopo (honestidade científica):**
    * Em Modo B, ataques *Cross-ID* *in-cadence/in-range* preservam **`FFE >= 1` por burst** (por projeto anti-*latch-up*).
