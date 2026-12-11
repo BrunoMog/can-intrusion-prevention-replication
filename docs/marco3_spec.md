@@ -64,10 +64,10 @@ Sem alterar o particionamento global do projeto (`Bloco 1` ≤ `Bloco 2` ≤ `Bl
 **Critérios formais de seleção de parceiros e ativação de `l3_active_mask`:**
 1. **Parceiros candidatos** $`\mathcal{N}_i`$ ($`|\mathcal{N}_i| \le M_{\text{ctx}} = 16`$, em `B1_fit` → `B1_es`):
    * Exclui estritamente o próprio ID (`partner_slot != slot_i`).
-   * Exige fração de validade causal ($`\Delta\tau \le T_{\max}(m)`$) `≥ 80%` em `B1_fit`, com limite de frescor:
+   * Exige fração de validade causal ($`\Delta\tau \le T_{\max}(m)`$) `≥ 80%` em `B1_fit`, com limite de frescor (`κ = 5`, `T_min = 100 ms`, `T_cap = 1000 ms`):
 
      ```math
-     T_{\max}(m) = \min\Big(T_{\text{cap}},\; \max\big(T_{\min},\; \kappa \cdot \mu_{\Delta t, m}\big)\Big), \quad \kappa = 5,\; T_{\min} = 100\,\text{ms},\; T_{\text{cap}} = 1000\,\text{ms}
+     T_{\max}(m) = \min\Big(T_{\text{cap}},\; \max\big(T_{\min},\; \kappa \cdot \mu_{\Delta t, m}\big)\Big)
      ```
 
    * Seleciona os até `16` IDs parceiros distintos com maior $`\max_{b' \in \text{active}(m)} |r(x_{i,b}, x_{m,b'})| \ge 0{,}60`$ em `B1_fit`, aplicando **poda de parceiros não-estacionários estritamente em `B1_es`** ($`R^2_{\text{es}}(p) \ge 0{,}40`$) e **re-poda Pass 1 → Pass 2 estritamente em `B1_fit -> B1_es`** antes de tocar `B1_gate`.
@@ -93,10 +93,10 @@ Sem alterar o particionamento global do projeto (`Bloco 1` ≤ `Bloco 2` ≤ `Bl
      \sigma_{\text{L3}, i, b} = \max\Big(1{,}4826 \cdot \text{MAD}(|e_{\text{B1-cal}, i, b}|),\; 0{,}5 \cdot Q_{0.95}(|e_{\text{B1-cal}, i, b}|),\; 0{,}5\Big)
      ```
 
-   * Escore padronizado no 5º byte (Fase B1):
+   * Escore padronizado no 5º byte (Fase B1, sobre o conjunto ativo $`\mathcal{A}_i \subseteq \{0..4\}`$ definido por `l3_active_mask(i)`, com `ε_L3 = 0,5`):
 
      ```math
-     R_{\text{L3}}(i, t) = \max_{b \in \{0..4\},\; b \in \text{l3\_active\_mask}(i)} \frac{|x_{i,t,b} - \hat{x}^{\text{L3}}_{i,t,b}|}{\sigma_{\text{L3}, i, b} + \epsilon_{\text{L3}}}, \quad \epsilon_{\text{L3}} = 0{,}5
+     R_{\text{L3}}(i, t) = \max_{b \in \mathcal{A}_i} \frac{|x_{i,t,b} - \hat{x}^{\text{L3}}_{i,t,b}|}{\sigma_{\text{L3}, i, b} + \epsilon_{\text{L3}}}
      ```
 
    * Limiares finais (`SOFT_SUSPECT` $`\alpha_{\text{L3}} = 0{,}005`$, Estágio 2 $`\alpha_{\text{S2}} = 0{,}001`$):
@@ -114,7 +114,15 @@ Sem alterar o particionamento global do projeto (`Bloco 1` ≤ `Bloco 2` ≤ `Bl
 Para um ID-alvo calibrado `i` com até $`K_i \le M_{\text{ctx}} = 16`$ parceiros selecionados $`\{m_0, \dots, m_{K_i - 1}\}`$ e `H = 2` cabeças (`d_k = 8`):
 
 1. **Pré-computação fora do caminho crítico (Thread 2, `Phase C`):**
-   * Ao fazer *commit* benigno confirmado do parceiro `m`, a Thread 2 calcula $`\tilde{x}_m = (x_m - \mu_m) / \max(s_m, 1{,}0) \in \mathbb{R}^8`$ e sua projeção de chave compartilhada $`k_m = W_{K,\text{shared}} \tilde{x}_m + b_{K,\text{shared}} \in \mathbb{R}^{16}`$, publicando ambos em `PerIdKvTripleBuf[m]`.
+   * Ao fazer *commit* benigno confirmado do parceiro `m`, a Thread 2 calcula o vetor normalizado e sua projeção de chave compartilhada, publicando ambos em `PerIdKvTripleBuf[m]`:
+
+     ```math
+     \begin{aligned}
+     \tilde{x}_m &= \frac{x_m - \mu_m}{\max(s_m,\; 1{,}0)} \in \mathbb{R}^8 \\
+     k_m &= W_{K,\text{shared}}\,\tilde{x}_m + b_{K,\text{shared}} \in \mathbb{R}^{16}
+     \end{aligned}
+     ```
+
 2. **Inferência na Fase A (`Thread 1`, janela `ID+DLC -> D4`, orçamento `60 µs`):**
    * Para cada parceiro $`p \in \{0, \dots, K_i - 1\}`$ (slot `m = partner_slot[i][p]`):
      * Lê o *snapshot* *lock-free* de `PerIdKvTripleBuf[m]`, `suspect_masked[m]` (`acquire`) e `t1_local_suspect_until_ns[m]` (buffer privado da Thread 1).
@@ -122,22 +130,23 @@ Para um ID-alvo calibrado `i` com até $`K_i \le M_{\text{ctx}} = 16`$ parceiros
 
        ```math
        \begin{aligned}
-       \text{mask}(p) = \Big(
-         & \text{valid}_m = 1 \;\land\; \text{suspect\_masked}_m = 0 \;\land\; t_{\text{now}} > \text{t1\_local\_suspect\_until}_m \\
-         & \land\; \text{slot}_m.\text{frame\_seq} < \text{seq}_t \;\land\; 0 \le \Delta\tau_{t,m} \le T_{\max}(m)
-       \Big)
+       \text{mask}(p) &= \big(\text{valid}_m = 1 \;\land\; \text{suspect\_masked}_m = 0 \;\land\; t_{\text{now}} > \text{t1\_local\_suspect\_until}_m\big) \\
+                      &\quad \land\; \big(\text{slot}_m.\text{frame\_seq} < \text{seq}_t \;\land\; 0 \le \Delta\tau_{t,m} \le T_{\max}(m)\big)
        \end{aligned}
        ```
 
      * Se `valid_count == 0`: **NÃO executa `softmax`** (zero risco de `NaN`/`0/0`); retorna `L3_available = 0` e a decisão recai exclusivamente sobre os Níveis `0 + 1 + 2`.
-   * Para cada cabeça `h ∈ {0, 1}` e parceiro válido `p`:
+   * Para cada cabeça `h ∈ {0, 1}` e parceiro válido `p` (com `τ_0 = 10 ms` e $`\gamma_{i,h} = \text{softplus}(\tilde{\gamma}_{i,h}) \ge 0`$):
 
      ```math
-     e_{i,h,p} = \frac{q_{i,h}^\top k_{m,h}}{\sqrt{d_k}} + a_{i,h,p} - \gamma_{i,h} \cdot \log\left(1 + \frac{\Delta\tau_{t,m}}{\tau_0}\right), \quad \tau_0 = 10\,\text{ms},\quad \gamma_{i,h} = \text{softplus}(\tilde{\gamma}_{i,h}) \ge 0
+     e_{i,h,p} = \frac{q_{i,h}^\top k_{m,h}}{\sqrt{d_k}} + a_{i,h,p} - \gamma_{i,h} \cdot \log\left(1 + \frac{\Delta\tau_{t,m}}{\tau_0}\right)
      ```
 
      ```math
-     \alpha_{i,h,p} = \frac{\exp(e_{i,h,p} - e_{\max})}{\sum_{p' : \text{mask}(p')} \exp(e_{i,h,p'} - e_{\max})}, \qquad v_{i,p} = W_{V,i,p}\,\tilde{x}_m + b_{V,i,p} \in \mathbb{R}^5
+     \begin{aligned}
+     \alpha_{i,h,p} &= \frac{\exp(e_{i,h,p} - e_{\max})}{\sum_{p' : \text{mask}(p')} \exp(e_{i,h,p'} - e_{\max})} \\
+     v_{i,p} &= W_{V,i,p}\,\tilde{x}_m + b_{V,i,p} \in \mathbb{R}^5
+     \end{aligned}
      ```
 
    * Agregação entre cabeças com peso por byte $`g_{i,b} = \sigma(\theta_{i,b}) \in (0, 1)`$:
@@ -149,14 +158,18 @@ Para um ID-alvo calibrado `i` com até $`K_i \le M_{\text{ctx}} = 16`$ parceiros
 3. **Especificação Completa e Reproduzível do Treinamento (NumPy puro, determinístico):**
    * **Semente única:** `rng = np.random.default_rng(42)` em todas as inicializações, embaralhamentos de mini-batches e máscaras de dropout.
    * **Inicialização exata:**
-     * $`W_{V,i,p} \in \mathbb{R}^{5 \times 8}`$, $`b_{V,i,p} \in \mathbb{R}^5`$: solução fechada Ridge ($`\lambda_{\text{init}} = 10{,}0`$) por parceiro individual `p` sobre amostras válidas de `B1_fit`.
-     * $`W_{K,\text{shared}} \in \mathbb{R}^{16 \times 8} \sim \mathcal{N}(0, 0{,}1^2)`$, $`b_{K,\text{shared}} = \mathbf{0}`$; $`q_{i,h} \in \mathbb{R}^{8} \sim \mathcal{N}(0, 0{,}1^2)`$; $`a_{i,h,p}`$ inicializado pelo *prior* log-precisão do Ridge em `B1_fit` ($`a_{i,h,p} = -0{,}5\log(\text{nMSE}_{i,p} + 0{,}02)`$ centralizado pelo máximo); $`\theta_{i,b} = 0`$ ($`g_{i,b} = 0{,}5`$); $`\tilde{\gamma}_{i,h} = -1{,}0`$ ($`\gamma_{i,h} = \log(1 + e^{-1}) \approx 0{,}3133 > 0`$).
+     * **Projeções de valor:** $`W_{V,i,p} \in \mathbb{R}^{5 \times 8}`$ e $`b_{V,i,p} \in \mathbb{R}^5`$ inicializados pela solução fechada Ridge (`λ_init = 10,0`) por parceiro individual `p` sobre amostras válidas de `B1_fit`.
+     * **Chaves e consultas:** $`W_{K,\text{shared}} \in \mathbb{R}^{16 \times 8} \sim \mathcal{N}(0, 0{,}1^2)`$, $`b_{K,\text{shared}} = \mathbf{0}`$ e $`q_{i,h} \in \mathbb{R}^{8} \sim \mathcal{N}(0, 0{,}1^2)`$.
+     * **Vieses estruturais, *gate* e decaimento:** $`a_{i,h,p} = -0{,}5\log(\text{nMSE}_{i,p} + 0{,}02)`$ (centralizado pelo máximo em `B1_fit`), `θ_{i,b} = 0` (`g_{i,b} = 0,5`) e `γ̃_{i,h} = -1,0` ($`\gamma_{i,h} = \log(1 + e^{-1}) \approx 0{,}3133 > 0`$).
    * **Função objetivo (agregação balanceada entre IDs e bytes ativos):**
      * Seja $`B_i \subseteq \{0..4\}`$ o conjunto de bytes candidatos (`SMOOTH`/`WRAP` com `span >= 10, std >= 2` em `B1_fit`) e $`\sigma_{0,i,b} = \max(\text{std}_{\text{B1-fit}}(x_{i,b}), 1{,}0)`$.
      * Para cada mini-batch $`S_i`$ do ID `i`:
 
        ```math
-       \mathcal{L}_i(\Theta) = \frac{1}{|S_i|} \sum_{t \in S_i} \frac{1}{|B_i|} \sum_{b \in B_i} \left(\frac{\hat{x}^{\text{L3}}_{i,t,b} - x_{i,t,b}}{\sigma_{0,i,b}}\right)^2 + \lambda_{L2} \big(\|W_{K,\text{shared}}\|_F^2 + \|q_i\|_F^2 + \|W_{V,i}\|_F^2\big)
+       \begin{aligned}
+       \mathcal{L}_i(\Theta) &= \frac{1}{|S_i|} \sum_{t \in S_i} \frac{1}{|B_i|} \sum_{b \in B_i} \left(\frac{\hat{x}^{\text{L3}}_{i,t,b} - x_{i,t,b}}{\sigma_{0,i,b}}\right)^2 \\
+                             &\quad + \lambda_{L2} \big(\|W_{K,\text{shared}}\|_F^2 + \|q_i\|_F^2 + \|W_{V,i}\|_F^2\big)
+       \end{aligned}
        ```
 
      * A perda global por época é a média uniforme sobre os IDs candidatos: $`\mathcal{L} = \frac{1}{|\mathcal{I}|}\sum_{i \in \mathcal{I}} \mathcal{L}_i`$ (evitando que IDs de `12,5 ms` dominem IDs de `250 ms` no gradiente de $`W_{K,\text{shared}}`$!).
