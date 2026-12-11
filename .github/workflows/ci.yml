@@ -1,0 +1,75 @@
+name: CAN-IPS v2.0 CI (C11 Sanitizers + Contract Tests)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  c11-and-contracts:
+    name: C11 TSan/ASan + Python Contract Suites
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install minimal runtime dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy scikit-learn scipy
+
+      - name: Build all C11 shared libraries (-std=c11 -Wall -Wextra -Werror)
+        run: make -C v2 all
+
+      - name: Run C11 concurrency & memory sanitizers (TSan + ASan/UBSan, 6/6)
+        run: make -C v2 test_sanitizers
+
+      - name: Run self-contained Python contract test suites (M1/M2/M3 T2-T11)
+        run: |
+          python v2/test_step1c_caches.py
+          python v2/test_step1d_level1.py
+          python v2/test_step2b_level2.py
+          python v2/test_step2c_level2_policy.py
+          python v2/test_marco3_contracts.py
+
+      - name: Verify versioned evaluation & test report integrity
+        run: |
+          python - <<'PY'
+          import json
+
+          with open("v2/results/unit_tests_report.json", encoding="utf-8") as f:
+              ut = json.load(f)
+          assert ut["all_passed"] is True, "unit_tests_report.json has failing suites"
+
+          with open("v2/results/tsan_asan_report.json", encoding="utf-8") as f:
+              ts = json.load(f)
+          assert ts["sanitizers"]["tsan"]["exit_code"] == 0, "TSan sanitizer failed"
+          assert ts["sanitizers"]["asan_ubsan"]["exit_code"] == 0, "ASan/UBSan sanitizer failed"
+
+          with open("v2/results/step3d_marco3_eval.json", encoding="utf-8") as f:
+              ev = json.load(f)
+          rd = ev["realtime_deadlines"]
+          assert rd["max_deadline_misses_phase_a"] == 0
+          assert rd["max_deadline_misses_d4"] == 0
+          assert rd["max_deadline_misses_d7"] == 0
+          assert ev["total_simulation_runs"] == 110
+
+          # Verify strict ceil >= 5.0 s contract on all active bytes in step3d_marco3_eval.json
+          for veh, fam in ev["vehicle_families"].items():
+              for var, rep in fam["l3_selection_reports"].items():
+                  for cid_hex, entry in rep.items():
+                      for bk, bv in entry.get("bytes", {}).items():
+                          if isinstance(bv, dict) and bv.get("active"):
+                              assert bv["min_shift_s_satisfied"] is True, f"{veh}/{var}/{cid_hex}/{bk}"
+                              assert bv["effective_min_shift_s"] >= 5.0, f"{veh}/{var}/{cid_hex}/{bk}: {bv['effective_min_shift_s']}"
+
+          print("All versioned reports & invariants verified cleanly.")
+          PY
