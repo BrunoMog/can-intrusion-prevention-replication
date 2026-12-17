@@ -3,9 +3,9 @@
 **Branch / Tag:** `main` (tag `v2.0`, originada na branch `v2-research`)  
 **Status:** Arquitetura `v2.0` implementada, auditada e congelada em ambiente de pesquisa (Marcos 1, 2 e 3).  
 **Documentos relacionados:**
-* Resumo executivo da pesquisa (`v2.0`): `docs/v2_resumo_executivo.md`
-* Roadmap faseado e registros empíricos: `docs/v2_roadmap.md`
-* Especificação e contratos do Marco 3: `docs/marco3_spec.md`
+* Visão consolidada do sistema: `docs/visao_geral_sistema.md`
+* Roadmap faseado e registros empíricos: `docs/specs/v2_roadmap.md`
+* Especificação e contratos do Marco 3: `docs/specs/marco3_spec.md`
 * Revisão bibliográfica estruturada pós-2021: `docs/revisao_bibliografica_can_ips.md`
 
 Este documento consolida o desenho arquitetural, o modelo de ameaça, as equações exatas, as estruturas em ISO C11 livres de *data race* (*SPSC Triple Buffering* e *Seqlock* sobre palavras atômicas), as restrições físicas do barramento CAN 2.0A (`500 kbps`), o protocolo experimental cronológico e os resultados empíricos auditados dos Marcos 1, 2 e 3.
@@ -195,7 +195,7 @@ onde `g_eff ∈ [1, g_max]` é derivado exclusivamente do intervalo real $`\Delt
   * **Prevenção e disponibilidade ponta a ponta:** zero regressão em ataques reais (`Replay 96,7%`, `DoS 99,5%`, `Speedometer 96,6%`, `Fuzzing 82,5%`), corte pela metade na disrupção benigna (`Disr1st`/`PermLoss`) e pior ID em relação ao Marco 1 (`Replay`: `Disr1st 1,893%` → **`0,980%`**, `PermLoss 1,623%` → **`0,801%`**, `WorstID 21,38%` → **`5,95%`**, `BenBO 766` → **`391`**; `DoS`: `Disr1st 2,590%` → **`1,274%`**, `PermLoss 2,295%` → **`1,040%`**, `WorstID 31,30%` → **`7,80%`**, `BenBO 683` → **`323`**; `Fuzzing`: `Disr1st 0,264%` → **`0,190%`**, `BenBO 42` → **`31`**; `OA_benign`: `Disr1st 1,006%`, `PermLoss 0,873%`, `WorstID 10,39%` → **`9,42%`**, `D7Blk = 0`; `MultiECU8 OA_benign`: `Disr1st 2,794%` → **`2,324%`**), **`84,2%`** em `OpelAstra_suffix_rec75` (`D7Blk = 0`) vs **`0,0%`** honesto em `OpelAstra_suffix_live` (limite informacional de `N=5`), e salto nos ataques furtivos *in-cadence/in-range* (estritamente 1 byte `D1` em `0x0C5`) de `0,0%–4,1%` (Marco 1) para **`84,2%` (`Step`)**, **`82,8%` (`Ramp`)** e **`33,3%` global / `83,3%` nos 2 bursts não-estacionários (`Stale Replay`)**. Bloqueios benignos residuais em `D7` permanecem declarados onde ocorrem (`17` em `Replay`, `8` em `DoS`, `90` em `Speedometer`, e `0` em todos os demais 7 cenários).
 
 ### Nível 3 — *ID-Triggered Value-Calibrated Cross-ID Micro-Attention* (Concluído & Auditado sob Split 4-Vias + BH-FDR)
-Especificação detalhada em `docs/marco3_spec.md`, implementação ISO C11 em `v2/csrc/level3_cross_id.{h,c}` e política em `v2/level3_policy.py`:
+Especificação detalhada em `docs/specs/marco3_spec.md`, implementação ISO C11 em `v2/csrc/level3_cross_id.{h,c}` e política em `v2/level3_policy.py`:
 1. **Tabela `PerIdKVCache` sem *Eviction* (`M_max = 128` slots) e Particionamento em 4 Vias do Bloco 1 (Zero Reutilização):**
    * Cada ID possui um *SPSC Triple Buffer* individual (`PerIdKvTripleBuf[128]`, sem *eviction* para IDs conhecidos) armazenando `x_norm[8]`, `frame_seq` e `ts_ns`, acompanhado de máscara atômica de isolamento de culpa (`suspect_masked[128]`, escritor único Thread 2) e micro-janela local na Thread 1 (`t1_local_suspect_until_ns[128]`).
    * O Bloco 1 é particionado em **4 fatias cronológicas disjuntas**: `B1_fit (55%)` (pesos e grafo inicial) → `B1_es (15%)` (*early stopping*, `λ` Ridge e re-poda Pass 1 → Pass 2) → **`B1_gate (20%)`** (tocada estritamente uma única vez sobre o modelo congelado para `R² ≥ 0,70`, permutação circular em blocos `B = 2.000` com deslocamento mínimo efetivo auditado `≥ 5,0 s` e controle global Benjamini-Hochberg FDR `q = 0,01`) → `B1_cal (10%)` + `Bloco 2` (escala `σ_L3`, limiares `τ` e estacionariedade; zero contato com Bloco 3).
