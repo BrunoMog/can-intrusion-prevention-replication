@@ -1,15 +1,15 @@
-name: CAN-IPS v2.0 CI (C11 Sanitizers + Contract Tests)
+name: CAN-IPS v2.0 CI (C11 Sanitizers + Contract Tests + ARM64)
 
 on:
   push:
-    branches: [main]
+    branches: [main, rpi4-benchmark]
   pull_request:
     branches: [main]
   workflow_dispatch:
 
 jobs:
   c11-and-contracts:
-    name: C11 TSan/ASan + Python Contract Suites
+    name: C11 TSan/ASan + Python Contract Suites (x86-64)
     runs-on: ubuntu-latest
 
     steps:
@@ -31,6 +31,9 @@ jobs:
 
       - name: Run C11 concurrency & memory sanitizers (TSan + ASan/UBSan, 6/6)
         run: make -C v2 test_sanitizers
+
+      - name: Run C11 benchmark harness under ASan/UBSan (22 benchmarks)
+        run: make -C v2 bench_kernels_asan
 
       - name: Run self-contained Python contract test suites (M1/M2/M3 T2-T11)
         run: |
@@ -73,3 +76,94 @@ jobs:
 
           print("All versioned reports & invariants verified cleanly.")
           PY
+
+  arm64-native-validation:
+    name: ARM64 Native Portability & Concurrency Validation
+    runs-on: ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Record ARM64 runner microarchitecture
+        run: |
+          uname -a
+          lscpu || true
+          grep -E 'CPU implementer|CPU part|model name' /proc/cpuinfo | head -n 12 || true
+
+      - name: Build C11 libraries, bench_kernels, and test_c11_plain (PROFILE=portable)
+        run: make -C v2 PROFILE=portable all bench_kernels test_c11_plain
+
+      - name: Run native ARM64 200k-frame concurrent stress test
+        run: ./v2/build/portable/build_test_c11_plain
+
+      - name: Run mandatory ASan/UBSan tests on ARM64
+        run: |
+          make -C v2 PROFILE=portable test_c11_asan
+          ./v2/build/portable/sanitizers/build_test_c11_asan
+          make -C v2 PROFILE=portable bench_kernels_asan
+
+      - name: Run diagnostic TSan check on ARM64
+        run: |
+          make -C v2 PROFILE=portable test_c11_tsan
+          set +e
+          TSAN_OUT=$(./v2/build/portable/sanitizers/build_test_c11_tsan 2>&1)
+          RC=$?
+          set -e
+          echo "$TSAN_OUT"
+          if [ "$RC" -ne 0 ]; then
+            if echo "$TSAN_OUT" | grep -qiE "unexpected memory mapping|ASLR|VMA"; then
+              echo "::warning::ARM64 runner kernel VA/VMA mapping incompatible with TSan runtime; skipping TSan."
+            else
+              exit "$RC"
+            fi
+          fi
+
+      - name: Run native ARM64 bench_kernels & validate schema/22 gates
+        run: |
+          ./v2/build/portable/build_bench_kernels \
+            --samples 5000 --warmup 500 --batches 200 --integrity-iters 50000 \
+            --output /tmp/bench_ci_arm64.json
+          python3 v2/scripts/compare_arch_benchmarks.py --validate /tmp/bench_ci_arm64.json
+
+  rpi4-cross-compile-qemu:
+    name: RPi4 Cortex-A72 Cross-Compile & QEMU Functional Smoke Test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install aarch64 cross-compiler and qemu-user
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu qemu-user file binutils-aarch64-linux-gnu
+
+      - name: Cross-compile for RPi4 (PROFILE=rpi4, -mcpu=cortex-a72)
+        run: make -C v2 PROFILE=rpi4 CROSS_COMPILE=aarch64-linux-gnu- all bench_kernels test_c11_plain
+
+      - name: Verify profile build isolation (no root v2/lib*.so created)
+        run: |
+          for f in libquant_iforest.so libips_caches_c11.so liblevel1_temporal.so liblevel2_predictor.so liblevel3_cross_id.so; do
+            if [ -e "v2/$f" ]; then
+              echo "ERROR: v2/$f should not exist for PROFILE=rpi4" >&2
+              exit 1
+            fi
+            test -f "v2/build/rpi4/$f"
+          done
+          echo "Build isolation verified cleanly."
+
+      - name: Inspect ELF architecture and ARMv8 atomic/barrier instructions
+        run: |
+          file v2/build/rpi4/build_bench_kernels
+          file v2/build/rpi4/build_bench_kernels | grep -q "ARM aarch64"
+          aarch64-linux-gnu-objdump -d v2/build/rpi4/libips_caches_c11.so | \
+            grep -E '\b(ldar|stlr|ldaxr|stlxr|dmb|cas|ldadd|swp)[a-z]*\b' | head -n 20
+
+      - name: Run QEMU user-mode functional/ABI smoke test (timings discarded)
+        run: |
+          qemu-aarch64 -L /usr/aarch64-linux-gnu ./v2/build/rpi4/build_test_c11_plain
+          qemu-aarch64 -L /usr/aarch64-linux-gnu ./v2/build/rpi4/build_bench_kernels \
+            --samples 1000 --warmup 100 --batches 100 --integrity-iters 10000 \
+            --output /tmp/bench_qemu_smoke.json
+          python3 v2/scripts/compare_arch_benchmarks.py --validate /tmp/bench_qemu_smoke.json
