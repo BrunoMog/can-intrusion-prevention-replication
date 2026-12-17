@@ -22,8 +22,9 @@ from sklearn.ensemble import IsolationForest
 
 V2_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT_DIR = os.path.dirname(V2_DIR)
-POC_DIR = os.path.join(ROOT_DIR, "poc_ips")
-for p in (V2_DIR, ROOT_DIR, POC_DIR):
+LEGACY_V1_DIR = os.path.join(ROOT_DIR, "legacy_v1")
+POC_DIR = os.path.join(LEGACY_V1_DIR, "poc_ips")
+for p in (V2_DIR, ROOT_DIR, LEGACY_V1_DIR, POC_DIR):
     if p not in sys.path:
         sys.path.insert(0, p)
 

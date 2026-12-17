@@ -27,8 +27,9 @@ from sklearn.ensemble import IsolationForest
 
 V2_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT_DIR = os.path.dirname(V2_DIR)
-POC_DIR = os.path.join(ROOT_DIR, "poc_ips")
-for p in (V2_DIR, ROOT_DIR, POC_DIR):
+LEGACY_V1_DIR = os.path.join(ROOT_DIR, "legacy_v1")
+POC_DIR = os.path.join(LEGACY_V1_DIR, "poc_ips")
+for p in (V2_DIR, ROOT_DIR, LEGACY_V1_DIR, POC_DIR):
     if p not in sys.path:
         sys.path.insert(0, p)
 
@@ -41,10 +42,10 @@ from quant_iforest import (
 )
 
 MODELS = [
-    ("Fuzzing", "poc_ips/models/fuzzing_stage1_5f.joblib"),
-    ("Drive Gear", "poc_ips/models/drive_gear_stage1_5f.joblib"),
-    ("RPM Gauge", "poc_ips/models/rpm_gauge_stage1_5f.joblib"),
-    ("Speedometer", "poc_ips/models/speedometer_stage1_5f.joblib"),
+    ("Fuzzing", "legacy_v1/poc_ips/models/fuzzing_stage1_5f.joblib"),
+    ("Drive Gear", "legacy_v1/poc_ips/models/drive_gear_stage1_5f.joblib"),
+    ("RPM Gauge", "legacy_v1/poc_ips/models/rpm_gauge_stage1_5f.joblib"),
+    ("Speedometer", "legacy_v1/poc_ips/models/speedometer_stage1_5f.joblib"),
 ]
 
 

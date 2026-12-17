@@ -16,26 +16,26 @@ datasets/*
 *.gz
 *.bz2
 
-# Caches de Folds e Divisões de Dados (gerados automaticamente pelo utils.py ~84MB)
-splits_cache/*
-!splits_cache/.gitkeep
+# Caches de Folds e Divisões de Dados (gerados automaticamente pelo legacy_v1/utils.py ~84MB)
+legacy_v1/splits_cache/*
+!legacy_v1/splits_cache/.gitkeep
 *.npz
 *.npy
 
 # Resultados Experimentais, Modelos Serializados e Logs
 # Mantém os CSVs de resultados (~2,2 MB ao todo) disponíveis no repositório para reprodutibilidade
-results/*
-!results/.gitkeep
-!results/*.csv
-models/*
-!models/.gitkeep
-poc_ips/results/*
-!poc_ips/results/.gitkeep
-!poc_ips/results/*.csv
-poc_ips/models/*
-!poc_ips/models/.gitkeep
-logs/*
-!logs/.gitkeep
+legacy_v1/results/*
+!legacy_v1/results/.gitkeep
+!legacy_v1/results/*.csv
+legacy_v1/models/*
+!legacy_v1/models/.gitkeep
+legacy_v1/poc_ips/results/*
+!legacy_v1/poc_ips/results/.gitkeep
+!legacy_v1/poc_ips/results/*.csv
+legacy_v1/poc_ips/models/*
+!legacy_v1/poc_ips/models/.gitkeep
+legacy_v1/logs/*
+!legacy_v1/logs/.gitkeep
 *.joblib
 *.pkl
 *.pickle

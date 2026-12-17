@@ -32,6 +32,8 @@ import pandas as pd
 # CONSTANTES GLOBAIS E CAMINHOS PADRÃO
 # ==============================================================================
 
+DEFAULT_SPLITS_CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "splits_cache")
+
 DATASET_PATHS = {
     'Fuzzing': 'datasets/Fuzzy_dataset.csv',
     'Drive Gear': 'datasets/gear_dataset.csv',
@@ -311,7 +313,7 @@ def compute_dataset_fingerprint(
 def get_split_indices(
     filepath_or_name: str,
     random_state: int = 42,
-    cache_dir: str = "splits_cache",
+    cache_dir: str = DEFAULT_SPLITS_CACHE_DIR,
     force_recompute: bool = False,
     strict_fingerprint: bool = True,
     allow_legacy_without_meta: bool = False,
@@ -505,7 +507,7 @@ def load_can_records_by_indices(
 def load_train_data(
     filepath_or_name: str,
     random_state: int = 42,
-    cache_dir: str = "splits_cache",
+    cache_dir: str = DEFAULT_SPLITS_CACHE_DIR,
     add_normalized_cols: bool = True
 ) -> pd.DataFrame:
     """
@@ -522,7 +524,7 @@ def load_train_data(
 def load_val_data(
     filepath_or_name: str,
     random_state: int = 42,
-    cache_dir: str = "splits_cache",
+    cache_dir: str = DEFAULT_SPLITS_CACHE_DIR,
     add_normalized_cols: bool = True
 ) -> pd.DataFrame:
     """
@@ -539,7 +541,7 @@ def load_val_data(
 def load_train_val_data(
     filepath_or_name: str,
     random_state: int = 42,
-    cache_dir: str = "splits_cache",
+    cache_dir: str = DEFAULT_SPLITS_CACHE_DIR,
     add_normalized_cols: bool = True
 ) -> pd.DataFrame:
     """
@@ -560,7 +562,7 @@ def load_train_val_data(
 def load_test_data(
     filepath_or_name: str,
     random_state: int = 42,
-    cache_dir: str = "splits_cache",
+    cache_dir: str = DEFAULT_SPLITS_CACHE_DIR,
     sample_size: Optional[int] = None,
     add_normalized_cols: bool = True
 ) -> pd.DataFrame:

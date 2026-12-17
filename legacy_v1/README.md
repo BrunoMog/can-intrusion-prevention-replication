@@ -3,10 +3,10 @@
 **Autores:** Bruno Antonio dos Santos Bezerra (`basb@cin.ufpe.br`) e Filipe Maciel Leicht (`fml@cin.ufpe.br`) — Centro de Informática (CIn), Universidade Federal de Pernambuco (UFPE)  
 **Contexto:** Projeto da disciplina CIN0114 (*Técnicas de Ataque e Detecção de Intrusão*), congelado na tag `v1.0` (commit `c20022d`)  
 **Artigo-base replicado:** *P. F. de Araujo-Filho et al.*, *"An Efficient Intrusion Prevention System for CAN: Hindering Cyber-Attacks With a Low-Cost Platform"*, IEEE Access, vol. 9, pp. 166855–166869, 2021 ([DOI: 10.1109/ACCESS.2021.3136147](https://doi.org/10.1109/ACCESS.2021.3136147))  
-**Relatório técnico completo (15 páginas, IEEEtran):** [`relatorio/relatorio_can_ips.pdf`](../relatorio/relatorio_can_ips.pdf)  
-**Continuação científica (`v2.0`):** [`docs/v2_resumo_executivo.md`](v2_resumo_executivo.md)
+**Relatório técnico completo (15 páginas, IEEEtran):** [`relatorio/relatorio_can_ips.pdf`](relatorio/relatorio_can_ips.pdf)  
+**Sistema atual (`v2/`):** [`docs/visao_geral_sistema.md`](../docs/visao_geral_sistema.md)
 
-> **Como ler este documento:** este texto sintetiza, de forma conceitual e autocontida, a primeira versão do projeto (`v1.0`) — cobrindo a replicação do artigo-base, a generalização em um segundo conjunto de dados independente, a proposta de melhoria em dois estágios com *Dual-Cache* e os limites identificados que motivaram diretamente a pesquisa da [`v2.0`](v2_resumo_executivo.md).
+> **Como ler este documento:** este texto sintetiza, de forma conceitual e autocontida, a primeira versão do projeto (`v1.0`, preservada nesta pasta `legacy_v1/`) — cobrindo a replicação do artigo-base, a generalização em um segundo conjunto de dados independente, a proposta de melhoria em dois estágios com *Dual-Cache* e os limites identificados que motivaram diretamente a arquitetura atual em [`docs/visao_geral_sistema.md`](../docs/visao_geral_sistema.md).
 
 ---
 
@@ -113,7 +113,7 @@ A avaliação crítica da `v1.0` expôs com clareza seis fronteiras metodológic
 
 ## 6. Ponte para a Evolução `v2.0`
 
-Cada uma das limitações diagnosticadas na `v1.0` definiu diretamente o programa de pesquisa da **`v2.0`** (detalhado em [`docs/v2_resumo_executivo.md`](v2_resumo_executivo.md)):
+Cada uma das limitações diagnosticadas na `v1.0` motivou diretamente a nova arquitetura do sistema (detalhada em [`docs/visao_geral_sistema.md`](../docs/visao_geral_sistema.md)):
 * Substituição das caches dinâmicas em Python por **três tabelas de capacidade fixa em C11 *lock-free*** com auditoria pós-8º byte e prevenção de reincidência de sufixo;
 * Adoção de **semântica física fiel do barramento CAN 2.0A** (sem acesso oracular aos bytes finais após aborto no 5º byte) e **particionamento estritamente cronológico** sem embaralhamento;
 * Introdução de **decisão graduada em três zonas**, **invariante anti-travamento (*anti-latch-up*)**, **predição temporal intra-ID** e **consistência causal entre identificadores correlacionados**;
@@ -122,8 +122,8 @@ Cada uma das limitações diagnosticadas na `v1.0` definiu diretamente o program
 ---
 
 ### Mapa Rápido dos Artefatos da `v1.0`
-* **Relatório técnico completo (PDF, 15 páginas):** [`relatorio/relatorio_can_ips.pdf`](../relatorio/relatorio_can_ips.pdf)
-* **Código-fonte da replicação e análise estatística:** [`run_experiments.py`](../run_experiments.py), [`post_analysis.py`](../post_analysis.py), [`utils.py`](../utils.py), [`config.py`](../config.py)
-* **Prova de conceito em 3 *threads* e simulador `v1.0`:** [`poc_ips/`](../poc_ips/) (motor em C `fast_iforest.c`, testes `test_equivalence.py` e `test_simulator.py`, resultados em `poc_ips/results/`)
-* **Resumo executivo da extensão científica (`v2.0`):** [`docs/v2_resumo_executivo.md`](v2_resumo_executivo.md)
-* **Visão geral do repositório e comandos de reprodução:** [`README.md`](../README.md)
+* **Relatório técnico completo (PDF, 15 páginas):** [`relatorio/relatorio_can_ips.pdf`](relatorio/relatorio_can_ips.pdf)
+* **Código-fonte da replicação e análise estatística:** [`run_experiments.py`](run_experiments.py), [`post_analysis.py`](post_analysis.py), [`utils.py`](utils.py), [`config.py`](config.py)
+* **Prova de conceito em 3 *threads* e simulador `v1.0`:** [`poc_ips/`](poc_ips/) (motor em C `fast_iforest.c`, testes `test_equivalence.py` e `test_simulator.py`, resultados em `poc_ips/results/`)
+* **Visão geral do sistema atual (`v2/`):** [`docs/visao_geral_sistema.md`](../docs/visao_geral_sistema.md)
+* **Vitrine principal do repositório:** [`README.md`](../README.md)
