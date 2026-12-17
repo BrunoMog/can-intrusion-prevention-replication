@@ -1,6 +1,6 @@
 # Especificação Técnica — Caracterização C11 em ARMv8 / Raspberry Pi 4 (`rpi4-benchmark`)
 
-**Status:** Revisão v1.1 (pós-auditoria externa, pré-implementação)  
+**Status:** Revisão v1.2 (pronta para implementação — pós-2ª auditoria externa)  
 **Branch alvo:** `rpi4-benchmark` (ramificada a partir de `main`, preservando a tag `v2.0` e todos os artefatos congelados)  
 **Escopo:** *Hardware targeting*, validação concorrente em modelo de memória fraco ARMv8 e caracterização temporal em C11 puro dos cinco núcleos críticos do CAN-IPS (`v2.0`) tendo a **Raspberry Pi 4 (BCM2711 / Cortex-A72, 64-bit OS `aarch64`)** como plataforma-alvo.
 
@@ -18,7 +18,7 @@ Na versão congelada `v2.0` (`tag v2.0`, commit `4c4f816`), os cinco núcleos de
 | Aspecto | Coberto? | Justificativa técnica |
 | :--- | :---: | :--- |
 | Compilação limpa em C11 para `aarch64` (`-mcpu=cortex-a72`) sem modificar os 5 kernels congelados | **Sim** | Perfis isolados no `Makefile` + `_Static_assert` de lock-freedom e layout de structs + checagem runtime de `atomic_is_lock_free()`. |
-| Ausência empírica de *torn reads* nos cenários exercitados em silício ARMv8 real (`CanIdTripleBuf` e `PerIdKvTripleBuf`) | **Sim** | Bancada dedicada `integrity_2t` e stress `build_test_c11_plain` em `ubuntu-24.04-arm` (CI) e na Raspberry Pi 4 física. |
+| Ausência empírica de *torn reads* nos cenários exercitados em hardware ARM64 nativo (`CanIdTripleBuf` e `PerIdKvTripleBuf`) | **Sim** | Bancada dedicada `integrity_2t` e stress `build_test_c11_plain` em `ubuntu-24.04-arm` (CI) e na Raspberry Pi 4 física. |
 | Latência observada (`P50`, `P95`, `P99`, `P99.9`, `Max`) dos kernels C11 e de **sequências compostas representativas** do caminho crítico (sem orquestração Python/FFI) | **Sim** | Executável C autônomo (`bench_kernels`) com medição individual, medição por lotes independentes e telemetria periódica `vcgencmd` na RPi 4 física. |
 | Degradação de latência e contagem de contenção Seqlock sob 2 threads em núcleos distintos verificados | **Sim** | Bancadas `contended_*` com seleção pela máscara real de `sched_getaffinity()` e verificação via `sched_getcpu()`. |
 | Latência *end-to-end* do IPS completo ou execução integral de `Level3CrossIdPolicy` | **Não** | Na `v2.0`, a política completa (regras de domínio, guardas temporárias, encaminhamento de eventos e Estágio 2) permanece em Python; o benchmark mede apenas os kernels C11 e sequências compostas representativas. |
@@ -26,6 +26,14 @@ Na versão congelada `v2.0` (`tag v2.0`, commit `4c4f816`), os cinco núcleos de
 | Atuação física bit-level pré-EOF no barramento CAN | **Não** | A Raspberry Pi 4 com controladores CAN via SPI (ex.: MCP2515/MCP2518FD) recebe o frame completo após o EOF; atuação pré-EOF exige front-end determinístico (MCU bare-metal, RP2040 PIO ou FPGA). |
 | Validação temporal **ou** validação de modelo de memória fraco usando QEMU | **Não** | `qemu-aarch64` (user-mode) é tradutor binário funcional (TCG); é usado **estritamente** como *smoke test* funcional, de ABI e de chamadas de sistema — nunca para reportar latências nem para alegar validação de ordenação de memória em silício ARMv8. |
 | Equivalência exata com a latência dos modelos `QuantIForest` treinados em `v2.0` | **Não** | As florestas do Nível 0 são **fixtures sintéticas determinísticas** em C puro (tamanho e profundidade controlados), não os pesos treinados reais de `OpelAstra`/`RenaultClio`. |
+
+### 1.2 Separação explícita dos três ambientes de execução
+
+| Ambiente | Microarquitetura típica | Papel nesta etapa |
+| :--- | :--- | :--- |
+| **Host `x86-64`** | `x86-64` (modelo de memória TSO) | Regressão integral da `v2.0`, sanitizers, cross-compile `rpi4` + *smoke test* QEMU, e baseline de comparação relativa. |
+| **Runner ARM64 do CI (`ubuntu-24.04-arm`)** | Hardware ARM64 nativo (ex.: Cobalt 100 / Neoverse N2, Armv9-A — **não** é Cortex-A72) | Portabilidade `aarch64`, testes funcionais, sanitizers e validação concorrente em processador ARM nativo, com identificação dinâmica da microarquitetura (`lscpu`, `CPU implementer`, `CPU part`). |
+| **Raspberry Pi 4 física** | BCM2711 / Cortex-A72 (Armv8-A, 64-bit OS) | Caracterização temporal e de memória da plataforma-alvo (indispensável para qualquer conclusão específica sobre a Raspberry Pi 4). |
 
 ---
 
@@ -52,7 +60,7 @@ O `Makefile` atual fixa `-march=native` na linha 2, o que impede compilação cr
 
 ### 3.2 Diretórios isolados por perfil + stamp de flags + compatibilidade Python
 
-Todos os artefatos compilados são gravados em **`v2/build/$(PROFILE)/`** (`v2/build/native/`, `v2/build/portable/`, `v2/build/rpi4/`), acompanhados de um arquivo stamp `v2/build/$(PROFILE)/.flags` atualizado apenas quando o texto `$(CC) | $(CFLAGS)` muda (garantindo recompilação mesmo se `CC` ou `CROSS_COMPILE` mudar dentro do mesmo `PROFILE`).
+Todos os artefatos compilados são gravados em **`v2/build/$(PROFILE)/`** (`v2/build/native/`, `v2/build/portable/`, `v2/build/rpi4/`), acompanhados de um arquivo stamp `v2/build/$(PROFILE)/.flags` atualizado apenas quando muda qualquer uma das variáveis `CC | CPPFLAGS | CFLAGS | LDFLAGS | LDLIBS` (garantindo recompilação mesmo se o compilador, flags de pré-processamento ou de ligação mudarem dentro do mesmo `PROFILE`). Os builds sanitizados ficam isolados em um subdiretório separado **`v2/build/$(PROFILE)/sanitizers/`**, para nunca se misturarem aos artefatos `-O3` de benchmark.
 
 Para preservar retrocompatibilidade com os wrappers Python da `v2.0` (que buscam `v2/lib*.so`), **somente quando `PROFILE=native`** os alvos `all` e `lib*.so` sincronizam (copiam) as 5 bibliotecas compartilhadas de `v2/build/native/lib*.so` para `v2/lib*.so`. Assim, `make -C v2 PROFILE=rpi4 all` nunca sobrescreve nem mistura `.so` `aarch64` na raiz de `v2/`.
 
@@ -74,17 +82,20 @@ ifeq ($(origin CFLAGS_ARCH_$(PROFILE)), undefined)
 $(error Unsupported PROFILE='$(PROFILE)'. Expected: native, portable, rpi4)
 endif
 
-CFLAGS    := $(CFLAGS_BASE) $(CFLAGS_ARCH_$(PROFILE))
-LDFLAGS   := -shared -lm
-BUILD_DIR := build/$(PROFILE)
+CFLAGS      := $(CFLAGS_BASE) $(CFLAGS_ARCH_$(PROFILE))
+LDFLAGS     := -shared -lm
+BUILD_DIR   := build/$(PROFILE)
+SAN_DIR     := $(BUILD_DIR)/sanitizers
 FLAGS_STAMP := $(BUILD_DIR)/.flags
 ```
 
 ### 3.3 Novos alvos de build
 
 - `bench_kernels` (`v2/build/$(PROFILE)/build_bench_kernels`): compila `csrc/bench_kernels.c` linkando diretamente os 5 fontes C11 (`quant_iforest.c`, `ips_caches_c11.c`, `level1_temporal.c`, `level2_predictor.c`, `level3_cross_id.c`) com `-lm -pthread`, sem dependência de `.so` ou `LD_LIBRARY_PATH`. Define `-DIPS_BUILD_PROFILE=\"$(PROFILE)\"` e `-DIPS_BUILD_CFLAGS=\"$(CFLAGS)\"` para autoidentificação no JSON.
-- `test_c11_plain` (`v2/build/$(PROFILE)/build_test_c11_plain`): compila `csrc/test_c11_tsan.c` com `$(CFLAGS)` (`-O3`, sem sanitizers) e `-lm -pthread`, para executar o stress concorrente de `200.000` frames em velocidade nativa no ARMv8 real e sob `qemu-aarch64`.
-- `clean`: remove `build/`, os 5 `v2/lib*.so` e os binários de sanitizers `build_test_c11_tsan` / `build_test_c11_asan`.
+- `test_c11_plain` (`v2/build/$(PROFILE)/build_test_c11_plain`): compila `csrc/test_c11_tsan.c` com `$(CFLAGS)` (`-O3`, sem sanitizers) e `-lm -pthread`, para executar o stress concorrente de `200.000` frames em velocidade nativa em hardware ARM64 e sob `qemu-aarch64`.
+- `bench_kernels_asan` (`v2/build/$(PROFILE)/sanitizers/build_bench_kernels_asan`): compila `csrc/bench_kernels.c` com `-O2 -g -fsanitize=address,undefined` e executa uma configuração reduzida cobrindo **todas as 22 bancadas** (`--samples 2000 --warmup 200 --batch-size 64 --batches 50 --integrity-iters 20000`), validando inicialização, threads, cálculo estatístico, limpeza de memória e gravação JSON.
+- `test_sanitizers`: move a saída de `build_test_c11_tsan` e `build_test_c11_asan` para `v2/build/$(PROFILE)/sanitizers/`, mantendo o alvo `make -C v2 test_sanitizers` 100% compatível com a `v2.0` (e isolado por perfil).
+- `clean`: remove `build/`, os 5 `v2/lib*.so` e eventuais binários legados `v2/build_test_c11_*` da raiz.
 
 *(Nota: `build/` já está listado em `.gitignore` linha 54; `*.so` já está listado na linha 50.)*
 
@@ -151,7 +162,8 @@ Todas as estruturas espelham a topologia de produção da `v2.0` (`v2/run_step3d
      - O pool de chaves de hit (`128` chaves para `Cache2_ALLOW` e `64` chaves para `Cache2_BLOCK_FULL`) é selecionado garantindo **zero colisões de evicção** (cada chave inserida é verificada após popular todo o pool; apenas conjuntos onde todas as chaves sobrevivem simultaneamente são aceitos).
      - Todas as entradas de hit são inseridas com `uses_left = 65535u` (`UINT16_MAX`) e `expires_ns = BENCH_TTL_FAR_NS` (`1ULL << 60`, muito acima do `now_ns` usado nas consultas).
      - Uma função auxiliar `refresh_cache_quotas()` re-insere/renova `uses_left = 65535u` **estritamente fora do trecho cronometrado** (antes de cada bancada, entre os `B` lotes independentes da medição em lote, e em blocos seguros de no máximo `32.768` consultas por chave nas medições individuais).
-     - O pool de chaves de **miss** (usado em `path_d4_miss_*`) usa `can_id` e prefixos explicitamente verificados como ausentes de `Cache2_ALLOW`, `Cache2_BLOCK_PREFIX` e `Cache1_QUARANTINE` (e disjuntos das chaves gravadas por T2 em `contended_d4_miss_s512`).
+     - O pool de chaves de **miss** (usado em `path_d4_miss_*`, `path_d7_audit`, `contended_d4_miss_s512` e `contended_d7_audit`) usa chaves explicitamente verificadas como ausentes da tabela consultada e disjuntas das chaves escritas por Thread 2.
+     - **Construção determinística de sobreposição de conjunto (`set_overlap_verified`):** para garantir que, em `contended_d4_miss_s512` (`Cache2_ALLOW` e `Cache2_BLOCK_PREFIX`) e `contended_d7_audit` (`Cache2_BLOCK_FULL`), a chave de miss `K_miss` lida por Thread 1 e a chave `K_write != K_miss` escrita por Thread 2 mapeiem para o **exato mesmo `set_idx`** sem duplicar a função de hash interna `splitmix64`, o harness executa na fase de setup (sobre uma tabela auxiliar/antes da coleta) `ips_c11_test_set_slot_contended(st, table_kind, K_miss, 1)` (API pública em `ips_caches_c11.h:299`), busca a primeira chave candidata `K_write != K_miss` cujo `lookup` retorne `contended == 1`, e restaura imediatamente `make_odd = 0`. Como há apenas `128`/`64` conjuntos, o setup completa em microssegundos e permanece válido mesmo se o hash interno mudar.
 
 2. **Nível 0 (`QuantIForestModel`) — Duas Fixtures Sintéticas Determinísticas:**
    *(Nota: são árvores sintéticas de tamanho e profundidade matematicamente exatos — **não** os modelos treinados reais da `v2.0`.)*
@@ -168,9 +180,16 @@ Todas as estruturas espelham a topologia de produção da `v2.0` (`v2/run_step3d
 
 5. **Nível 3 (`Level3Engine`):**
    - `L3_VAR_ATTN` (variante principal, `2` heads, `d_k = 8`, `K = 16` parceiros válidos e frescos — pior caso `L3_MAX_PARTNERS = 16`) e `L3_VAR_LINEAR` (controle, `K = 16`), com `8` slots calibrados (`max_calibrated = 8`) e `46` slots populados em `PerIdKVCache`.
-   - **Controle estrito de `l3_partner_entry_is_valid()` (`level3_cross_id.c:400-417`):** como a função exige simultaneamente `e->frame_seq < seq_t`, `ts_ns >= e->ts_ns` e `ts_ns - e->ts_ns <= t_max_ns`, as bancadas de latência configuram `t_max_ns = BENCH_L3_TMAX_NS` (`1ULL << 50`) e mantêm `seq_t` e `ts_ns` de Thread 1 **estritamente acima** do teto máximo que Thread 2 pode atingir durante a bancada (ex.: `seq_t = BENCH_READER_SEQ_CEIL = (1ULL << 50)` e `ts_ns = BENCH_READER_TS_CEIL = (1ULL << 50)`, enquanto commits usam `seq` em `[1 .. 10^9]` e `ts_ns = 10^9 + seq * 1000`). Isso impede qualquer saída antecipada silenciosa (`valid_count < 16`) por avanço da Thread 2.
+   - **Controle estrito de todas as invariantes de `l3_partner_entry_is_valid()` (`level3_cross_id.c:400-417`):** para cada um dos `K = 16` parceiros `m`, a fixture garante explicitamente as seis condições exigidas pela função:
+     1. `e->valid == 1u` (todos os `46` slots recebem commit inicial em `level3_t2_commit_kv()` com `clear_suspect = 1`);
+     2. `atomic_load(&eng->suspect_masked[m]) == 0u`;
+     3. `eng->t1_local_suspect_until_ns[m] == 0ULL` (ou estritamente menor que `ts_ns` do leitor);
+     4. `e->frame_seq < seq_t`;
+     5. `ts_ns >= e->ts_ns`;
+     6. `ts_ns - e->ts_ns <= eng->slot_stats[m].t_max_ns`.
+   - Para manter as condições 4–6 verdadeiras mesmo sob escrita contínua da Thread 2, as bancadas de latência configuram `t_max_ns = BENCH_L3_TMAX_NS` (`1ULL << 50`) e mantêm `seq_t` e `ts_ns` de Thread 1 **estritamente acima** do teto máximo que Thread 2 pode atingir durante a bancada (`seq_t = BENCH_READER_SEQ_CEIL = (1ULL << 50)` e `ts_ns = BENCH_READER_TS_CEIL = (1ULL << 50)`, enquanto commits usam `seq` em `[1 .. 10^9]` e `ts_ns = 10^9 + seq * 1000`). Isso impede qualquer saída antecipada silenciosa (`valid_count < 16`) por avanço da Thread 2.
 
-### 4.3 Matriz Completa de Bancadas (21 Bancadas) e Gates de Cobertura
+### 4.3 Matriz Completa de Bancadas (22 Bancadas) e Gates de Cobertura
 
 Toda bancada possui um **gate semântico obrigatório**: se o caminho pretendido não for efetivamente exercitado (por ex. esgotamento de quota, rejeição de commit por sequência não-monotônica ou rejeição de parceiro em L3), o executável encerra com **exit code `3`** (falha de validade da bancada).
 
@@ -202,24 +221,33 @@ Toda bancada possui um **gate semântico obrigatório**: se o caminho pretendido
 9. `k_l2_c_ar4_i16` — `level2_t2_commit_and_precompute` (`L2_VAR_AR_I16`, `frame_seq` crescente) | Gate: `commits_accepted == total_calls`.
 10. `k_l3_a_attn_k16` — `level3_eval_phase_a` (`L3_VAR_ATTN`, `K = 16`) | Gate: `l3_available == total_calls && valid_partners_min == 16`.
 11. `k_l3_a_linear_k16` — `level3_eval_phase_a` (`L3_VAR_LINEAR`, `K = 16`) | Gate: `l3_available == total_calls && valid_partners_min == 16`.
-12. `k_l3_b1_attn` — `level3_eval_phase_b1` (`L3_VAR_ATTN`) | Gate: `l3_available == total_calls`.
+12. `k_l3_b1_attn` — `level3_eval_phase_b1` (`L3_VAR_ATTN`), recebendo um `L3PhaseAResult` válido (`l3_available == 1`, `valid_partners_count == 16`) pré-computado por `level3_eval_phase_a()` **fora** do intervalo cronometrado | Gate: `l3_available == total_calls`.
 13. `k_l3_c_attn` — `level3_t2_commit_kv` (`L3_VAR_ATTN`, `frame_seq` crescente) | Gate: `commits_accepted == total_calls`.
 
 #### D. Sequências Compostas Representativas do Caminho Crítico — Leitor Isolado (5 bancadas)
-*(Medem sequências compostas representativas das chamadas C11 acionadas por `Level3CrossIdPolicy`, **sem** a lógica de orquestração Python e **sem** FFI.)*
+*(Medem sequências compostas representativas das chamadas C11 acionadas por `Level3CrossIdPolicy` / `Level2Policy`, **sem** a lógica de orquestração Python e **sem** FFI. Para isolar cada orçamento temporal sem incluir o custo da fase anterior, os resultados prévios necessários são preparados **fora** do intervalo cronometrado: `path_d4_*` e `contended_d4_miss_s512` recebem `Level1PhaseAResult` e `L3PhaseAResult` pré-computados; `path_d7_audit` e `contended_d7_audit` recebem o estado lógico de uma autorização obtida previamente na Fase B1 (`cur_allow_hit = 1` e `expected_suffix` de 24 bits).)*
 
 14. `path_phase_a` — `level1_eval_phase_a` + `level3_eval_phase_a` (`L3_VAR_ATTN`, `K = 16`) | Gate: `l3_available == N && valid_partners_min == 16`.
 15. `path_d4_fast_hit` — `lookup_block_prefix` (miss) → `t1_quarantine_check` (miss) → `lookup_quarantine` (miss) → `level2_eval_phase_b1` → `level3_eval_phase_b1` → `lookup_allow` (**hit**) | Gate: `allow_hits == N && l2_ready == N && l3_available == N`.
 16. `path_d4_miss_s512` — mesma sequência de `path_d4_fast_hit` com **miss** em `Cache2_ALLOW` → `quant_iforest_depth_sum_q8_one(L0_DEFAULT_S512)` | Gate: `allow_hits == 0 && l2_ready == N && l3_available == N`.
 17. `path_d4_miss_s16384` — mesma sequência de `path_d4_fast_hit` com **miss** em `Cache2_ALLOW` → `quant_iforest_depth_sum_q8_one(L0_STRESS_S16384)` | Gate: `allow_hits == 0 && l2_ready == N && l3_available == N`.
-18. `path_d7_audit` — `ips_c11_lookup_block_full` (**hit**) + `ips_pack_suffix24` + comparação de sufixo 24-bit (incluindo ramo de divergência com `ips_c11_t1_quarantine_add` em 5% dos quadros) | Gate: `block_full_hits == N`.
+18. `path_d7_audit` — espelha o ramo de auditoria de sufixo de `on_phase_b2` (`v2/level2_policy.py:1030-1069`): `ips_c11_lookup_block_full` (**miss**, pois `hit` ou `contended` encerrariam com `BLOCK_D7` antes da auditoria!) → estado prévio `cur_allow_hit = 1` → `ips_pack_suffix24` + comparação de 24 bits com `expected_suffix` (5% dos quadros com divergência acionando apenas `ips_c11_t1_quarantine_add`, respeitando o contrato *single-writer* de Thread 1 em C11; o anel privado `t1_local_quar` é limpo no teardown fora da cronometragem). *(O caminho mutuamente exclusivo de bloqueio imediato por hit em `Cache2_BLOCK_FULL` é coberto por `k_cache_block_full` e `contended_d7_block_lookup`.)* | Gate: `block_full_hits == 0 && suffix_audits == N && suffix_divergences == expected_5pct`.
 
-#### E. Sequências Compostas sob Contenção Real de 2 Threads (3 bancadas)
+#### E. Sequências Compostas sob Contenção Real de 2 Threads (4 bancadas)
 *(Medição pura de latência em Thread 1 sem verificações semânticas extras dentro do laço cronometrado, enquanto Thread 2 realiza escritas contínuas concorrentes em `core-t2` com `frame_seq` crescente.)*
 
-19. `contended_phase_a` — T1 executa `path_phase_a` (`seq_t = BENCH_READER_SEQ_CEIL`, `ts_ns = BENCH_READER_TS_CEIL`); T2 executa continuamente `level2_t2_commit_and_precompute` + `level3_t2_commit_kv` nos 16 slots parceiros | Gate: `l3_available == N && valid_partners_min == 16 && writer_commits > 0`.
-20. `contended_d4_miss_s512` — T1 executa `path_d4_miss_s512` sobre chaves de miss disjuntas das chaves de escrita; T2 atualiza continuamente `Cache2_ALLOW`, `Cache2_BLOCK_PREFIX`, `CanIdTripleBuf` e `PerIdKvTripleBuf` | Gate: `l2_ready == N && l3_available == N && allow_hits == 0 && writer_commits > 0`. Registra `seqlock_contended_d4`.
-21. `contended_d7_audit` — T1 consulta continuamente o pool de chaves de `Cache2_BLOCK_FULL`; T2 atualiza continuamente essas mesmas entradas **in-place** com `uses_left = 65535u` (usando apenas `<= 64` chaves sem evicção e `expires_ns = BENCH_TTL_FAR_NS`) | Gate: `block_full_hits + seqlock_contended_d7 == N && writer_commits > 0`. Registra `seqlock_contended_d7`.
+**Protocolo obrigatório de sincronização e sobreposição (todas as 4 bancadas):**
+1. Thread 2 entra em execução, fixa afinidade em `core-t2`, registra `t2_cpu_observed = sched_getcpu()`, grava `atomic_store_explicit(&writer_active, 1, memory_order_release)` e aguarda em `pthread_barrier_wait(&start_barrier)` junto com Thread 1 (após Thread 1 fixar `core-t1` e registrar `t1_cpu_observed`).
+2. Thread 2 permanece em laço contínuo de escrita **até** Thread 1 concluir todas as `W + N` iterações e sinalizar `atomic_store_explicit(&stop_flag, 1, memory_order_release)` (impedindo que Thread 2 termine antes da janela de medição de Thread 1).
+3. Thread 1 captura `c0 = atomic_load_explicit(&writer_commits, memory_order_acquire)` imediatamente ao entrar nas `N` iterações cronometradas (após warm-up) e `c1` imediatamente ao sair (antes de setar `stop_flag = 1`), e registra explicitamente **três níveis distintos**:
+   - **Concorrência ativa:** `distinct_cores_verified` (`t1_cpu != t2_cpu`), `reader_iterations_while_writer_active` (checagem atômica de `writer_active == 1`, gate `== N`) e `writer_commits_during_reader = c1 - c0` (gate `> 0`);
+   - **Sobreposição de acessos:** `updates_observed_by_reader` (diferença de `frame_seq` / `seq_ver` efetivamente observada por Thread 1 entre início e fim da janela, gate `> 0`) e `set_overlap_verified` (nas bancadas de cache com `K_miss` e `K_write` no mesmo `set_idx`);
+   - **Contenção observada no Seqlock:** `seqlock_contended_*` (reportada sem exigir mínimo arbitrário, pois depende da duração da janela e do escalonamento do SO).
+
+19. `contended_phase_a` — T1 executa `path_phase_a` (`seq_t = BENCH_READER_SEQ_CEIL`, `ts_ns = BENCH_READER_TS_CEIL`); T2 executa continuamente `level2_t2_commit_and_precompute` + `level3_t2_commit_kv` nos 16 slots parceiros | Gate: `l3_available == N && valid_partners_min == 16 && writer_commits_during_reader > 0 && reader_iterations_while_writer_active == N && updates_observed_by_reader > 0`.
+20. `contended_d4_miss_s512` — T1 executa `path_d4_miss_s512` sobre `K_miss` (com `Level1PhaseAResult` e `L3PhaseAResult` pré-computados); T2 atualiza continuamente `K_write != K_miss` no **mesmo `set_idx`** de `Cache2_ALLOW` e `Cache2_BLOCK_PREFIX` (`set_overlap_verified == true`), além de `CanIdTripleBuf` e `PerIdKvTripleBuf`. Seguindo `level3_policy.py:604-610` e `747-748`, se `lookup_block_prefix` retornar `contended == 1`, a iteração encerra cedo (*fail-closed*) sem executar L0 (`prefix_contended_early_exit`); se apenas `lookup_allow` retornar `contended == 1`, o fluxo segue normalmente para L0 | Gate: `allow_hits == 0 && set_overlap_verified == true && (l0_evals + prefix_contended_early_exit == N) && l0_evals > 0 && writer_commits_during_reader > 0 && reader_iterations_while_writer_active == N && updates_observed_by_reader > 0`. Registra `seqlock_contended_d4_prefix` e `seqlock_contended_d4_allow`.
+21. `contended_d7_audit` — T1 executa `path_d7_audit` (`K_miss` em `Cache2_BLOCK_FULL`, estado prévio `cur_allow_hit = 1` / `expected_suffix`); T2 atualiza continuamente `K_write != K_miss` no **mesmo `set_idx`** de `Cache2_BLOCK_FULL` (`set_overlap_verified == true`). Se `lookup_block_full` retornar `contended == 1`, a iteração retorna imediatamente (*fail-closed*, sem auditar sufixo); caso contrário, executa `ips_pack_suffix24` e comparação de sufixo | Gate: `block_full_hits == 0 && set_overlap_verified == true && (suffix_audits + seqlock_contended_d7_audit == N) && suffix_audits > 0 && writer_commits_during_reader > 0 && reader_iterations_while_writer_active == N`.
+22. `contended_d7_block_lookup` — mede o caminho de bloqueio por assinatura completa sob contenção: T1 consulta continuamente o pool `K_hit` (`<= 64` chaves sem evicção) em `Cache2_BLOCK_FULL`; T2 atualiza continuamente essas mesmas entradas **in-place** com `uses_left = 65535u` e `expires_ns = BENCH_TTL_FAR_NS` (retorno imediato `BLOCK_D7`, sem auditoria de sufixo) | Gate: `(block_full_hits + seqlock_contended_d7_block == N) && block_full_hits > 0 && writer_commits_during_reader > 0 && reader_iterations_while_writer_active == N && updates_observed_by_reader > 0`.
 
 ### 4.4 Política Estatística: Individual vs. Lotes Independentes
 
@@ -239,11 +267,18 @@ Alinhados exatamente com `SimConfigV2` em `v2/sim_can_v2.py:93-115` (`wire_budge
 | `code_hw_2us` | Orçamento com front-end rápido | `2 µs` | **`68 µs`** | `84 µs` | `36 µs` |
 | `code_hw_10us` | Orçamento conservador (Marco 3) | `10 µs` | **`60 µs`** | `76 µs` | `28 µs` |
 
-### 4.6 Esquema do Relatório JSON (`schema_version: "1.1"`)
+### 4.6 Contabilização de Memória e Esquema do Relatório JSON (`schema_version: "1.2"`)
+
+O relatório diferencia explicitamente três grandezas de memória (evitando a expressão ambígua "footprint exato"):
+- **`logical_bytes`:** tamanho lógico dos dados retornado pelas funções `*_memory_bytes()` de cada módulo C11 (sem o arredondamento de `aligned_alloc`);
+- **`allocated_bytes`:** total efetivamente solicitado às funções de alocação considerando o arredondamento para múltiplos de 64 bytes (`align64`) empregado em `quant_iforest.c`, `ips_caches_c11.c` e `level2_predictor.c` (por exemplo, para `L0_DEFAULT_S512`: `sizeof(QuantIForestModel) + align64(400) + align64(204000) = 48 + 448 + 204032 = 204528 B`, contra `204448 B` lógicos);
+- **`process_bytes`:** memória residente observada pelo processo via `/proc/self/status` (`proc_vm_rss_bytes` e `proc_vm_hwm_bytes`).
+
+> **Nota:** O conteúdo JSON abaixo é **exclusivamente ilustrativo**. Os valores numéricos são fictícios e servem apenas para demonstrar o formato do relatório; não representam medições, resultados esperados nem critérios de desempenho.
 
 ```json
 {
-  "schema_version": "1.1",
+  "schema_version": "1.2",
   "generated_at_utc": "2026-12-17T23:00:00Z",
   "build_info": {
     "profile": "rpi4",
@@ -254,6 +289,12 @@ Alinhados exatamente com `SimConfigV2` em `v2/sim_can_v2.py:93-115` (`wire_budge
     "atomic_int_lock_free": 2,
     "runtime_all_atomic_lock_free": true,
     "cflags": "-std=c11 -O3 -Wall -Wextra -Werror -fPIC -mcpu=cortex-a72"
+  },
+  "cpu_info": {
+    "machine": "aarch64",
+    "implementer": "0x41",
+    "part": "0xd08",
+    "model_name": "Cortex-A72"
   },
   "runtime_env": {
     "n_samples": 50000,
@@ -287,15 +328,28 @@ Alinhados exatamente com `SimConfigV2` em `v2/sim_can_v2.py:93-115` (`wire_budge
     "block_full_pool_size": 64
   },
   "memory_bytes": {
-    "l0_s512": 204448,
-    "l0_s16384": 1638048,
-    "caches_c11": 74000,
-    "level1": 10000,
-    "level2_ar4_i16": 57424,
-    "level3_attn_k16": 90000,
-    "rt_total_with_s512": 435872,
-    "proc_vm_rss_bytes": 4194304,
-    "proc_vm_hwm_bytes": 4194304
+    "logical_bytes": {
+      "l0_s512": 204448,
+      "l0_s16384": 1638048,
+      "caches_c11": 74000,
+      "level1": 10000,
+      "level2_ar4_i16": 57424,
+      "level3_attn_k16": 90000,
+      "rt_total_with_s512": 435872
+    },
+    "allocated_bytes": {
+      "l0_s512": 204528,
+      "l0_s16384": 1638144,
+      "caches_c11": 74240,
+      "level1": 10000,
+      "level2_ar4_i16": 57536,
+      "level3_attn_k16": 90000,
+      "rt_total_with_s512": 436304
+    },
+    "process_bytes": {
+      "proc_vm_rss_bytes": 4194304,
+      "proc_vm_hwm_bytes": 4194304
+    }
   },
   "timer_overhead_ns": { "p50_ns": 20.0, "p95_ns": 25.0, "p99_ns": 32.0, "p99_9_ns": 45.0, "max_ns": 120.0, "mean_ns": 21.5 },
   "deadlines_ns": {
@@ -309,7 +363,8 @@ Alinhados exatamente com `SimConfigV2` em `v2/sim_can_v2.py:93-115` (`wire_budge
     "temporal_torn_read_errors": 0,
     "kv_torn_read_errors": 0,
     "kv_updates_observed": 42000,
-    "writer_commits_total": 310000,
+    "writer_commits_during_reader": 310000,
+    "reader_iterations_while_writer_active": 200000,
     "distinct_cores_verified": true
   },
   "benchmarks": {
@@ -318,20 +373,21 @@ Alinhados exatamente com `SimConfigV2` em `v2/sim_can_v2.py:93-115` (`wire_budge
       "batch_amortized_ns": { "batch_size": 256, "n_batches": 2000, "mean_ns": 31.4, "p50_ns": 31.1, "p95_ns": 33.2, "p99_ns": 35.8, "p99_9_ns": 41.0, "max_ns": 68.5 },
       "coverage": { "hits": 562000, "total_calls": 562000, "gate_passed": true }
     },
-    "path_phase_a": {
-      "per_call_ns": { "n_samples": 50000, "mean_ns": 1850.0, "p50_ns": 1810.0, "p95_ns": 2050.0, "p99_ns": 2190.0, "p99_9_ns": 4800.0, "max_ns": 14200.0 },
+    "contended_d7_audit": {
+      "per_call_ns": { "n_samples": 50000, "mean_ns": 120.0, "p50_ns": 110.0, "p95_ns": 145.0, "p99_ns": 190.0, "p99_9_ns": 620.0, "max_ns": 4100.0 },
       "misses": { "wire_raw": 0, "code_hw_0us": 0, "code_hw_2us": 0, "code_hw_10us": 0 },
-      "coverage": { "l3_available": 50000, "valid_partners_min": 16, "total_calls": 50000, "gate_passed": true }
+      "overlap": {
+        "distinct_cores_verified": true,
+        "set_overlap_verified": true,
+        "reader_iterations_while_writer_active": 50000,
+        "writer_commits_during_reader": 210000,
+        "updates_observed_by_reader": 18000,
+        "seqlock_contended": 4
+      },
+      "coverage": { "block_full_hits": 0, "suffix_audits": 49996, "seqlock_contended": 4, "total_calls": 50000, "gate_passed": true }
     }
   },
-  "contention_counters": {
-    "seqlock_contended_d4": 12,
-    "seqlock_contended_d7": 4,
-    "writer_commits_phase_a": 145000,
-    "writer_commits_d4": 180000,
-    "writer_commits_d7": 210000
-  },
-  "checksum_sink": "0x..."
+  "checksum_sink": "0x0123456789abcdef"
 }
 ```
 
@@ -356,7 +412,7 @@ bash v2/scripts/run_rpi4_bench.sh \
 ```
 
 **Fluxo de execução:**
-1. **Detecção do ambiente:** coleta `uname -m`, `uname -r`, `/proc/device-tree/model` (se existir), compilador (`gcc --version | head -n 1`) e `scaling_governor` de `/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor`.
+1. **Detecção do ambiente:** coleta `uname -m`, `uname -r`, `/proc/device-tree/model` (se existir), `lscpu` (se disponível), `CPU implementer` / `CPU part` / `model name` de `/proc/cpuinfo`, compilador (`gcc --version | head -n 1`) e `scaling_governor` de `/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor`.
    - Emite aviso visível se o governor não for `performance`, sem modificar configurações do sistema automaticamente (não exige `sudo`).
 2. **Compilação isolada no perfil escolhido:** executa `make -C v2 PROFILE=<profile> all bench_kernels test_c11_plain` (os artefatos ficam em `v2/build/<profile>/`, sem contaminar outros perfis).
 3. **Gate funcional concorrente:** executa `./v2/build/<profile>/build_test_c11_plain` (`200.000` frames concorrentes); se falhar, aborta antes da coleta temporal.
@@ -378,7 +434,7 @@ bash v2/scripts/run_rpi4_bench.sh \
 ### 5.2 `v2/scripts/compare_arch_benchmarks.py`
 
 Script em biblioteca padrão Python 3 (zero dependência externa) que lê dois ou mais JSONs gerados por `bench_kernels` (suportando também agregação de múltiplas rodadas `run1..runM` por grupo via flag ou diretório):
-- Valida `schema_version == "1.1"`, `temporal_torn_read_errors == 0`, `kv_torn_read_errors == 0`, `kv_updates_observed > 0`, `gate_passed == true` em todas as bancadas e `l0_s512_avg_depth_observed == 7.0` / `l0_s16384_avg_depth_observed == 10.0`;
+- Valida `schema_version == "1.2"`, `temporal_torn_read_errors == 0`, `kv_torn_read_errors == 0`, `kv_updates_observed > 0`, `gate_passed == true` em todas as 22 bancadas (incluindo `writer_commits_during_reader > 0` e `reader_iterations_while_writer_active == N` nas 4 bancadas `contended_*`) e `l0_s512_avg_depth_observed == 7.0` / `l0_s16384_avg_depth_observed == 10.0`;
 - Exibe tabela Markdown comparativa de `per_call_ns` (`P50`, `P99`, `P99.9`, `Max`, razão `Alvo / Baseline`, mediana e intervalo `min..max` entre rodadas independentes, e *deadline misses* nos 4 envelopes `wire_raw`, `code_hw_0us`, `code_hw_2us`, `code_hw_10us`);
 - Exibe tabela separada de `batch_amortized_ns` para os 11 microkernels (claramente rotulada como custo amortizado de lote, não latência individual);
 - Exibe o fator de contenção (`contended_* / path_*` em `P99` e `Max`) e o status de `distinct_cores_verified` por arquitetura.
@@ -387,15 +443,16 @@ Script em biblioteca padrão Python 3 (zero dependência externa) que lê dois o
 
 ## 6. Validação Automatizada no CI (`.github/workflows/ci.yml`)
 
-Na branch `rpi4-benchmark`, o workflow `.github/workflows/ci.yml` mantém integralmente o job existente `c11-and-contracts` em `ubuntu-latest` (`x86-64`) e adiciona dois jobs dedicados (garantindo que o gatilho `push` também inclua `rpi4-benchmark` enquanto a branch estiver em desenvolvimento):
+Na branch `rpi4-benchmark`, o workflow `.github/workflows/ci.yml` mantém integralmente o job existente `c11-and-contracts` em `ubuntu-latest` (`x86-64`) — acrescentando nele a execução de `make -C v2 bench_kernels_asan` — e adiciona dois jobs dedicados (garantindo que o gatilho `push` também inclua `rpi4-benchmark` enquanto a branch estiver em desenvolvimento):
 
 1. **`arm64-native-validation` (`runs-on: ubuntu-24.04-arm`):**
-   - Executa em **hardware ARMv8 real** (runner nativo ARM64 do GitHub Actions — usado exclusivamente para validação funcional, concorrência em modelo de memória fraco e *smoke test*, nunca reportado como latência de Raspberry Pi 4).
+   - Executa em **hardware ARM64 nativo** (os runners hospedados pelo GitHub utilizam processadores Cobalt 100 baseados em Neoverse N2, Armv9-A — **não** o Cortex-A72 da Raspberry Pi 4; o job valida portabilidade `aarch64`, concorrência e *smoke test*, nunca reportado como latência da Raspberry Pi 4).
    - Passos:
+     - Registra `lscpu`, `CPU implementer`, `CPU part` e `uname -a` no log do job.
      - `make -C v2 PROFILE=portable all bench_kernels test_c11_plain`
-     - `./v2/build/portable/build_test_c11_plain` (`200.000` frames concorrentes em silício ARMv8 real)
-     - Build e execução obrigatória de `build_test_c11_asan` (`ASan/UBSan` em ARM64); execução diagnóstica/verificada de `build_test_c11_tsan` (registrando explicitamente se o kernel do runner tiver incompatibilidade de mapeamento VA com `TSan`).
-     - `./v2/build/portable/build_bench_kernels --samples 5000 --warmup 500 --batches 200 --integrity-iters 50000 --output /tmp/bench_ci_arm64.json` + validação estrita via `compare_arch_benchmarks.py` (incluindo `temporal_torn_read_errors == 0`, `kv_torn_read_errors == 0` e `gate_passed == true`).
+     - `./v2/build/portable/build_test_c11_plain` (`200.000` frames concorrentes em hardware ARM64 nativo)
+     - Build e execução obrigatória de `v2/build/portable/sanitizers/build_test_c11_asan` e `make -C v2 PROFILE=portable bench_kernels_asan` (`ASan/UBSan` em ARM64); execução diagnóstica/verificada de `v2/build/portable/sanitizers/build_test_c11_tsan` (registrando explicitamente se o kernel do runner tiver incompatibilidade de mapeamento VA com `TSan`).
+     - `./v2/build/portable/build_bench_kernels --samples 5000 --warmup 500 --batches 200 --integrity-iters 50000 --output /tmp/bench_ci_arm64.json` + validação estrita via `compare_arch_benchmarks.py` (incluindo `temporal_torn_read_errors == 0`, `kv_torn_read_errors == 0` e `gate_passed == true` nas 22 bancadas).
 
 2. **`rpi4-cross-compile-qemu` (`runs-on: ubuntu-latest`):**
    - Instala `gcc-aarch64-linux-gnu` e `qemu-user`.
@@ -414,8 +471,8 @@ Na branch `rpi4-benchmark`, o workflow `.github/workflows/ci.yml` mantém integr
 
 1. **Zero regressão na `v2.0` (`x86-64`):** `make -C v2 all && make -C v2 test_sanitizers` (`6/6` PASS) e `v2/run_all_tests.py` (`9/9` PASS), sem qualquer edição nos 5 kernels C11 congelados nem nos wrappers Python.
 2. **Isolamento de perfis verificado:** compilar `PROFILE=native` e depois `PROFILE=rpi4` (ou `PROFILE=portable`) não reutiliza binários com flags antigas nem altera `v2/lib*.so` da raiz.
-3. **Higiene de memória do harness:** `bench_kernels.c` compilado com `-fsanitize=address,undefined` executa ponta a ponta com `0` erros de ASan, LeakSanitizer e UBSan.
-4. **Integridade concorrente completa:** `temporal_torn_read_errors == 0`, `kv_torn_read_errors == 0` e `kv_updates_observed > 0` em `x86-64`, `ubuntu-24.04-arm` (ARMv8 real) e `qemu-aarch64` (*smoke test* funcional).
-5. **Gates semânticos de 100% das 21 bancadas:** `gate_passed == true` em todas as bancadas (hits `1.0`, misses `0.0`, commits `100%` aceitos, `valid_partners_min == 16`, `l0_s512_avg_depth_observed == 7.0`, `l0_s16384_avg_depth_observed == 10.0`).
+3. **Higiene de memória do harness:** o alvo `make -C v2 PROFILE=<p> bench_kernels_asan` (compilado com `-fsanitize=address,undefined` em `v2/build/<p>/sanitizers/`) executa ponta a ponta sobre todas as **22 bancadas** com `0` erros de ASan, LeakSanitizer e UBSan, tanto localmente (`x86-64`) quanto no CI (`x86-64` e `ubuntu-24.04-arm`).
+4. **Integridade concorrente completa:** `temporal_torn_read_errors == 0`, `kv_torn_read_errors == 0` e `kv_updates_observed > 0` em `x86-64`, em hardware ARM64 nativo (`ubuntu-24.04-arm`, com microarquitetura registrada via `lscpu`/`/proc/cpuinfo`) e em `qemu-aarch64` (*smoke test* funcional/ABI).
+5. **Gates semânticos individuais das 22 bancadas:** `gate_passed == true` em cada bancada conforme seu contrato específico na Seção 4.3 (por exemplo: hit em `Cache2_ALLOW` em `path_d4_fast_hit`; miss em `Cache2_ALLOW` em `path_d4_miss_*`; miss em `Cache2_BLOCK_FULL` com auditoria de sufixo em `path_d7_audit`; hit ou `contended` sem auditoria de sufixo em `contended_d7_block_lookup`; `100%` dos commits aceitos em `k_l2_c_*` e `k_l3_c_*`; `valid_partners_min == 16` em `k_l3_a_*`/`path_phase_a`/`contended_phase_a`; `l0_s512_avg_depth_observed == 7.0` e `l0_s16384_avg_depth_observed == 10.0`; além de `writer_commits_during_reader > 0`, `reader_iterations_while_writer_active == N` e `set_overlap_verified == true` onde aplicável nas bancadas `contended_*`).
 6. **Validação do script RPi 4:** `bash -n v2/scripts/run_rpi4_bench.sh` sem erros e dry-run completo com `--profile native --runs 2 --samples 5000` gerando JSONs e arquivos de telemetria válidos.
 7. **Baseline `x86-64` coletado:** 3 rodadas independentes gravadas em `v2/results/hw_bench/` no host local para comparação imediata assim que as rodadas da Raspberry Pi 4 física forem coletadas.
