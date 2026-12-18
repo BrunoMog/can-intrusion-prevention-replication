@@ -13,32 +13,38 @@ CORE_T1="auto"
 CORE_T2="auto"
 MLOCK=0
 RT_FIFO=0
+ALLOW_SINGLE_CORE=0
+LABEL=""
 OUT_DIR="v2/results/hw_bench"
 
 usage() {
     cat <<'EOF'
 Usage: bash v2/scripts/run_rpi4_bench.sh [options]
   --profile rpi4|portable|native   Build profile (default: auto-detect rpi4 or native)
+  --label NAME                     Output filename label (default: sanitized hostname)
   --runs M                         Number of independent runs (default: 3)
   --samples N                      Samples per benchmark (default: 50000)
   --core-t1 SPEC                   CPU ID for Thread 1 or 'auto' (default: auto)
   --core-t2 SPEC                   CPU ID for Thread 2 or 'auto' (default: auto)
   --mlock 0|1                      Enable mlockall after prefault (default: 0)
   --rt-fifo PRIO                   SCHED_FIFO priority on T1, 0=off (default: 0)
+  --allow-single-core              Pass --allow-single-core (non-multicore smoke test only)
   --out-dir DIR                    Output directory (default: v2/results/hw_bench)
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --profile)  PROFILE="$2"; shift 2 ;;
-        --runs)     RUNS="$2"; shift 2 ;;
-        --samples)  SAMPLES="$2"; shift 2 ;;
-        --core-t1)  CORE_T1="$2"; shift 2 ;;
-        --core-t2)  CORE_T2="$2"; shift 2 ;;
-        --mlock)    MLOCK="$2"; shift 2 ;;
-        --rt-fifo)  RT_FIFO="$2"; shift 2 ;;
-        --out-dir)  OUT_DIR="$2"; shift 2 ;;
+        --profile)           PROFILE="$2"; shift 2 ;;
+        --label)             LABEL="$2"; shift 2 ;;
+        --runs)              RUNS="$2"; shift 2 ;;
+        --samples)           SAMPLES="$2"; shift 2 ;;
+        --core-t1)           CORE_T1="$2"; shift 2 ;;
+        --core-t2)           CORE_T2="$2"; shift 2 ;;
+        --mlock)             MLOCK="$2"; shift 2 ;;
+        --rt-fifo)           RT_FIFO="$2"; shift 2 ;;
+        --allow-single-core) ALLOW_SINGLE_CORE=1; shift 1 ;;
+        --out-dir)           OUT_DIR="$2"; shift 2 ;;
         -h|--help)  usage; exit 0 ;;
         *)          echo "Unknown option: $1" >&2; usage; exit 1 ;;
     esac
@@ -59,8 +65,16 @@ fi
 
 ARCH="$(uname -m)"
 KERNEL_REL="$(uname -r)"
+OS_PRETTY="unavailable"
+if [[ -r /etc/os-release ]]; then
+    OS_PRETTY="$(awk -F= '/^PRETTY_NAME=/{gsub(/^"|"$/,"",$2); print $2; exit}' /etc/os-release 2>/dev/null || echo unavailable)"
+fi
 HOST_RAW="$(hostname -s 2>/dev/null || hostname || echo unknown)"
 HOST_SAFE="$(printf '%s' "$HOST_RAW" | tr -c 'A-Za-z0-9._-' '_')"
+LABEL_SAFE="$HOST_SAFE"
+if [[ -n "$LABEL" ]]; then
+    LABEL_SAFE="$(printf '%s' "$LABEL" | tr -c 'A-Za-z0-9._-' '_')"
+fi
 GCC_VER="$(gcc --version | head -n 1)"
 
 CPU_IMPL="$(awk -F: '/^CPU implementer/{gsub(/^[ \t]+|[ \t]+$/,"",$2); print $2; exit}' /proc/cpuinfo 2>/dev/null || true)"
@@ -78,17 +92,35 @@ echo "  Cores:       T1=${CORE_T1}, T2=${CORE_T2} | mlock=${MLOCK} | rt_fifo=${R
 echo "============================================================"
 
 # Check scaling_governor without modifying system settings
-GOV_FILES=(/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor)
+GOV_FILES=(/sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor)
 GOV_LIST=""
+GOV_JSON="[]"
+GOV_ALL_PERF="null"
 NON_PERF=0
 if [[ -r "${GOV_FILES[0]}" ]]; then
+    GOV_JSON="["
+    FIRST_GOV=1
     for gf in "${GOV_FILES[@]}"; do
+        cpu_dir="$(basename "$(dirname "$(dirname "$gf")")")"
         g="$(cat "$gf" 2>/dev/null || echo unknown)"
         GOV_LIST="${GOV_LIST}${g} "
         if [[ "$g" != "performance" ]]; then
             NON_PERF=1
         fi
+        g_esc="$(printf '%s' "$g" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+        c_esc="$(printf '%s' "$cpu_dir" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+        if [[ "$FIRST_GOV" -eq 0 ]]; then
+            GOV_JSON="${GOV_JSON}, "
+        fi
+        GOV_JSON="${GOV_JSON}{\"cpu\": \"${c_esc}\", \"governor\": \"${g_esc}\"}"
+        FIRST_GOV=0
     done
+    GOV_JSON="${GOV_JSON}]"
+    if [[ "$NON_PERF" -eq 0 ]]; then
+        GOV_ALL_PERF="true"
+    else
+        GOV_ALL_PERF="false"
+    fi
     echo "  Governors:   $(printf '%s' "$GOV_LIST" | tr ' ' '\n' | sort -u | tr '\n' ' ')"
     if [[ "$NON_PERF" -eq 1 ]]; then
         echo "[WARNING] CPU frequency governor is NOT 'performance'. Results may reflect DVFS scaling." >&2
@@ -150,8 +182,8 @@ json_escape() {
 
 echo "[3/3] Executing ${RUNS} independent benchmark run(s)..."
 for r in $(seq 1 "$RUNS"); do
-    BENCH_JSON="${OUT_DIR}/bench_${HOST_SAFE}_${ARCH}_${PROFILE}_run${r}.json"
-    TELEM_JSON="${OUT_DIR}/telemetry_${HOST_SAFE}_${ARCH}_${PROFILE}_run${r}.json"
+    BENCH_JSON="${OUT_DIR}/bench_${LABEL_SAFE}_${ARCH}_${PROFILE}_run${r}.json"
+    TELEM_JSON="${OUT_DIR}/telemetry_${LABEL_SAFE}_${ARCH}_${PROFILE}_run${r}.json"
 
     THROT_BEFORE="$(read_throttled_hex)"
     MON_TMP="$(mktemp)"
@@ -170,12 +202,18 @@ for r in $(seq 1 "$RUNS"); do
         MON_PID=$!
     fi
 
+    EXTRA_ARGS=()
+    if [[ "$ALLOW_SINGLE_CORE" -eq 1 ]]; then
+        EXTRA_ARGS+=(--allow-single-core)
+    fi
+
     "$BENCH_BIN" \
         --samples "$SAMPLES" \
         --core-t1 "$CORE_T1" \
         --core-t2 "$CORE_T2" \
         --mlock "$MLOCK" \
         --rt-fifo "$RT_FIFO" \
+        "${EXTRA_ARGS[@]}" \
         --output "$BENCH_JSON"
 
     if [[ -n "$MON_PID" ]]; then
@@ -191,9 +229,20 @@ for r in $(seq 1 "$RUNS"); do
         -v tb="$THROT_BEFORE" \
         -v ta="$THROT_AFTER" \
         -v host="$(json_escape "$HOST_SAFE")" \
+        -v label="$(json_escape "$LABEL_SAFE")" \
         -v arch="$(json_escape "$ARCH")" \
+        -v krel="$(json_escape "$KERNEL_REL")" \
+        -v osname="$(json_escape "$OS_PRETTY")" \
+        -v gccv="$(json_escape "$GCC_VER")" \
         -v prof="$(json_escape "$PROFILE")" \
         -v dt="$(json_escape "$DT_MODEL")" \
+        -v cimpl="$(json_escape "${CPU_IMPL:-unavailable}")" \
+        -v cpart="$(json_escape "${CPU_PART:-unavailable}")" \
+        -v cmod="$(json_escape "${CPU_MODEL:-unavailable}")" \
+        -v gov_json="$GOV_JSON" \
+        -v gov_all_perf="$GOV_ALL_PERF" \
+        -v mlock_req="$MLOCK" \
+        -v rt_fifo_req="$RT_FIFO" \
         -v run_id="$r" \
         '
         function hex2dec(h,   s, i, c, v) {
@@ -248,9 +297,20 @@ for r in $(seq 1 "$RUNS"); do
             prior_sticky = (has_vc == 1) ? bit_and(b_val, 983040) : 0;
             printf "{\n";
             printf "  \"host\": \"%s\",\n", host;
+            printf "  \"label\": \"%s\",\n", label;
             printf "  \"arch\": \"%s\",\n", arch;
+            printf "  \"kernel_release\": \"%s\",\n", krel;
+            printf "  \"os_pretty_name\": \"%s\",\n", osname;
+            printf "  \"gcc_version\": \"%s\",\n", gccv;
             printf "  \"profile\": \"%s\",\n", prof;
             printf "  \"device_tree_model\": \"%s\",\n", dt;
+            printf "  \"cpu_implementer\": \"%s\",\n", cimpl;
+            printf "  \"cpu_part\": \"%s\",\n", cpart;
+            printf "  \"cpu_model\": \"%s\",\n", cmod;
+            printf "  \"cpu_governors\": %s,\n", gov_json;
+            printf "  \"governor_all_performance\": %s,\n", gov_all_perf;
+            printf "  \"mlock_requested\": %s,\n", (mlock_req == 1 ? "true" : "false");
+            printf "  \"rt_fifo_requested\": %d,\n", rt_fifo_req;
             printf "  \"run\": %d,\n", run_id;
             printf "  \"vcgencmd_available\": %s,\n", (has_vc == 1 ? "true" : "false");
             printf "  \"throttled_before_hex\": \"%s\",\n", tb;
@@ -296,6 +356,16 @@ for r in $(seq 1 "$RUNS"); do
             if ($i == "\"max_ns\":") { mx=$(i+1); gsub(/[,}]/, "", mx); }
         }
         printf "  %-28s P50=%8.1f ns | P99=%8.1f ns | Max=%9.1f ns\n", cur, p50+0, p99+0, mx+0;
+    }
+    cur != "" && /"(per_call_full_path_ns|per_call_audit_completed_ns|per_call_hit_ns)":/ {
+        ns=""; p50=""; p99=""; mx="";
+        for (i=1; i<=NF; i++) {
+            if ($i == "\"n_samples\":") { ns=$(i+1); gsub(/,/, "", ns); }
+            if ($i == "\"p50_ns\":") { p50=$(i+1); gsub(/,/, "", p50); }
+            if ($i == "\"p99_ns\":") { p99=$(i+1); gsub(/,/, "", p99); }
+            if ($i == "\"max_ns\":") { mx=$(i+1); gsub(/[,}]/, "", mx); }
+        }
+        printf "    -> pure branch (n=%s): P50=%s ns | P99=%s ns | Max=%s ns\n", ns, p50, p99, mx;
     }
     cur != "" && /"misses":/ {
         w=""; h10="";

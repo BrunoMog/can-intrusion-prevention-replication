@@ -46,6 +46,23 @@
 #define L3_NUM_CALIBRATED       8
 #define L3_NUM_PARTNERS         16
 #define QUOTA_REFRESH_BLOCK     16384
+#define PROGRESS_SUBWINDOWS     20
+
+#define CHECK_PTHREAD(call) do { \
+    int _pt_rc = (call); \
+    if (_pt_rc != 0) { \
+        fprintf(stderr, "Fatal pthread error in %s: %s (%d)\n", #call, strerror(_pt_rc), _pt_rc); \
+        exit(1); \
+    } \
+} while (0)
+
+#define CHECK_BARRIER_WAIT(bp) do { \
+    int _bw_rc = pthread_barrier_wait(bp); \
+    if (_bw_rc != 0 && _bw_rc != PTHREAD_BARRIER_SERIAL_THREAD) { \
+        fprintf(stderr, "Fatal pthread_barrier_wait error: %s (%d)\n", strerror(_bw_rc), _bw_rc); \
+        exit(1); \
+    } \
+} while (0)
 
 /* CAN 2.0A 500 kbps timing envelopes (aligned with v2/sim_can_v2.py) */
 #define ENV_WIRE_PHASE_A_NS     80000ULL
@@ -73,8 +90,22 @@ typedef struct {
     int   core_t2_req;       /* -1 = auto */
     int   mlock_req;
     int   rt_fifo_req;
+    int   allow_single_core; /* 0 = strict >= 2 distinct CPUs (default) */
     const char *output_path;
 } BenchConfig;
+
+typedef struct {
+    int      total;
+    int      with_progress;
+    uint64_t commits_min;
+    uint64_t commits_max;
+    uint64_t commits_total;
+} SubwindowProgress;
+
+typedef struct {
+    uint32_t regions_touched;
+    uint64_t bytes_touched;
+} PrefaultTracker;
 
 typedef struct {
     double mean_ns;
@@ -119,7 +150,7 @@ static size_t align64(size_t bytes) {
     return p ? p : 64u;
 }
 
-static void prefault_region(void *ptr, size_t bytes, size_t page_sz) {
+static void prefault_rw(PrefaultTracker *pt, void *ptr, size_t bytes, size_t page_sz) {
     if (!ptr || bytes == 0u) return;
     volatile uint8_t *p = (volatile uint8_t *)ptr;
     for (size_t off = 0; off < bytes; off += page_sz) {
@@ -128,6 +159,85 @@ static void prefault_region(void *ptr, size_t bytes, size_t page_sz) {
     }
     uint8_t last = p[bytes - 1u];
     p[bytes - 1u] = last;
+    if (pt) {
+        pt->regions_touched++;
+        pt->bytes_touched += (uint64_t)bytes;
+    }
+}
+
+/* Read-only prefault for single-threaded setup over zero-initialized regions containing _Atomic fields. */
+static volatile uint64_t g_prefault_ro_sink = 0ULL;
+static void prefault_ro(PrefaultTracker *pt, const void *ptr, size_t bytes, size_t page_sz) {
+    if (!ptr || bytes == 0u) return;
+    const volatile uint8_t *p = (const volatile uint8_t *)ptr;
+    uint64_t acc = 0ULL;
+    for (size_t off = 0; off < bytes; off += page_sz) {
+        acc += p[off];
+    }
+    acc += p[bytes - 1u];
+    g_prefault_ro_sink ^= acc;
+    if (pt) {
+        pt->regions_touched++;
+        pt->bytes_touched += (uint64_t)bytes;
+    }
+}
+
+static void prefault_cache_table(PrefaultTracker *pt, IpsCacheTable *tbl, size_t page_sz) {
+    if (!tbl || tbl->num_sets == 0u) return;
+    size_t n_slots = (size_t)tbl->num_sets * (size_t)IPS_CACHE_WAYS;
+    prefault_ro(pt, tbl->slots, n_slots * sizeof(IpsAtomicSlot32), page_sz);
+    prefault_ro(pt, tbl->ref_bits, n_slots * sizeof(_Atomic uint8_t), page_sz);
+    prefault_ro(pt, tbl->uses_rem, n_slots * sizeof(_Atomic uint32_t), page_sz);
+    prefault_rw(pt, tbl->clock_hands, (size_t)tbl->num_sets * sizeof(uint8_t), page_sz);
+}
+
+static void prefault_spsc_ring(PrefaultTracker *pt, IpsSpscRing *r, size_t page_sz) {
+    if (!r || !r->items || r->cap == 0u || r->elem_size == 0u) return;
+    prefault_rw(pt, r->items, (size_t)r->cap * r->elem_size, page_sz);
+}
+
+static void sw_init(SubwindowProgress *sw, int total_iters, int *out_idx, int *out_next_end) {
+    memset(sw, 0, sizeof(*sw));
+    sw->total = (total_iters >= PROGRESS_SUBWINDOWS) ? PROGRESS_SUBWINDOWS : (total_iters > 0 ? total_iters : 1);
+    sw->commits_min = UINT64_MAX;
+    *out_idx = 0;
+    *out_next_end = (int)(((int64_t)1 * (int64_t)total_iters) / (int64_t)sw->total);
+    if (*out_next_end < 1 && total_iters > 0) *out_next_end = 1;
+}
+
+static inline void sw_record_tick(
+    SubwindowProgress      *sw,
+    int                     completed_iters,
+    int                     total_iters,
+    int                    *sw_idx,
+    int                    *sw_next_end,
+    uint64_t         *sw_prev_c,
+    _Atomic uint64_t *writer_commits
+) {
+    while (*sw_idx < sw->total && completed_iters >= *sw_next_end) {
+        uint64_t cur_c = atomic_load_explicit(writer_commits, memory_order_acquire);
+        uint64_t dc = cur_c - *sw_prev_c;
+        *sw_prev_c = cur_c;
+        if (dc > 0ULL) sw->with_progress++;
+        if (dc < sw->commits_min) sw->commits_min = dc;
+        if (dc > sw->commits_max) sw->commits_max = dc;
+        (*sw_idx)++;
+        if (*sw_idx < sw->total) {
+            *sw_next_end = (int)(((int64_t)(*sw_idx + 1) * (int64_t)total_iters) / (int64_t)sw->total);
+        }
+    }
+}
+
+static void sw_finalize(SubwindowProgress *sw, uint64_t total_commits) {
+    sw->commits_total = total_commits;
+    if (sw->commits_min == UINT64_MAX) sw->commits_min = 0ULL;
+}
+
+static void read_cache_set_seq_vers(const IpsCacheTable *tbl, uint32_t set_idx, uint32_t out_v[IPS_CACHE_WAYS]) {
+    size_t base = (size_t)set_idx * (size_t)IPS_CACHE_WAYS;
+    for (uint32_t w = 0u; w < IPS_CACHE_WAYS; w++) {
+        out_v[w] = atomic_load_explicit(&tbl->slots[base + w].seq_ver, memory_order_acquire);
+    }
 }
 
 static int cmp_double_asc(const void *a, const void *b) {
@@ -343,6 +453,7 @@ static void print_usage(const char *prog) {
         "  --core-t2 SPEC       CPU ID for Thread 2 (writer) or 'auto' (default auto)\n"
         "  --mlock 0|1          Attempt mlockall after prefault (default 0)\n"
         "  --rt-fifo PRIO       Attempt SCHED_FIFO priority [0..99] on T1 (default 0)\n"
+        "  --allow-single-core  Allow running with < 2 CPUs (smoke tests only; disables distinct-core gate)\n"
         "  --output PATH        Write JSON report to PATH (default stdout)\n",
         prog
     );
@@ -557,13 +668,14 @@ static void refresh_cache_quotas(
 }
 
 static int build_cache_pools_and_overlap(
-    CanKey8 *allow_pool,
-    CanKey8 *bf_pool,
-    CanKey8 *k_miss_d4,
-    CanKey8 *k_write_d4,
-    CanKey8 *k_miss_d7,
-    CanKey8 *k_write_d7,
-    int     *out_set_overlap_verified
+    CanKey8  *allow_pool,
+    CanKey8  *bf_pool,
+    CanKey8  *k_miss_d4,
+    CanKey8  *k_write_d4,
+    CanKey8  *k_miss_d7,
+    CanKey8  *k_write_d7,
+    int      *out_set_overlap_verified,
+    uint32_t *out_d7_set_idx
 ) {
     uint64_t rng = BENCH_SEED ^ 0xA5A55A5A1234ULL;
     IpsC11State *probe = ips_c11_create(128u, 64u, 64u, 64u, 64u);
@@ -671,6 +783,19 @@ static int build_cache_pools_and_overlap(
     ips_c11_test_set_slot_contended(ov_probe, 1, k_miss_d4->can_id, k_miss_d4->d8, 0);
 
     ips_c11_test_set_slot_contended(ov_probe, 2, k_miss_d7->can_id, k_miss_d7->d8, 1);
+    int d7_set_found = 0;
+    uint32_t d7_set_idx = 0u;
+    for (uint32_t s = 0u; s < ov_probe->cache2_block_full.num_sets; s++) {
+        uint32_t sv = atomic_load_explicit(
+            &ov_probe->cache2_block_full.slots[(size_t)s * IPS_CACHE_WAYS].seq_ver,
+            memory_order_acquire
+        );
+        if (sv & 1u) {
+            d7_set_idx = s;
+            d7_set_found = 1;
+            break;
+        }
+    }
     int ov_d7 = 0;
     for (uint32_t tries = 0u; tries < 100000u; tries++) {
         k_write_d7->can_id = 0x151u; /* distinct CAN ID from 0x100 */
@@ -684,7 +809,8 @@ static int build_cache_pools_and_overlap(
     ips_c11_test_set_slot_contended(ov_probe, 2, k_miss_d7->can_id, k_miss_d7->d8, 0);
     ips_c11_destroy(ov_probe);
 
-    *out_set_overlap_verified = (ov_d4 && ov_d7) ? 1 : 0;
+    if (out_d7_set_idx) *out_d7_set_idx = d7_set_idx;
+    *out_set_overlap_verified = (ov_d4 && ov_d7 && d7_set_found) ? 1 : 0;
     return *out_set_overlap_verified;
 }
 
@@ -693,15 +819,14 @@ static int build_cache_pools_and_overlap(
  * ============================================================================ */
 
 typedef struct {
-    IpsC11State     *caches;
-    Level2Engine    *l2;
-    Level3Engine    *l3;
-    int              core_t2;
+    IpsC11State      *caches;
+    Level2Engine     *l2;
+    Level3Engine     *l3;
+    int               core_t2;
     pthread_barrier_t barrier;
-    _Atomic int      writer_active;
-    _Atomic int      stop_flag;
-    _Atomic uint64_t writer_commits;
-    int              t2_cpu_observed;
+    _Atomic int       stop_flag;
+    _Atomic uint64_t  writer_commits;
+    int               t2_cpu_observed;
 } IntegrityCtx;
 
 static void integ_expected_payload(uint64_t seq, uint32_t slot, uint8_t out[8]) {
@@ -719,10 +844,9 @@ static void *integrity_writer_thread(void *arg) {
     cpu_set_t set;
     CPU_ZERO(&set);
     CPU_SET(ctx->core_t2, &set);
-    pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+    CHECK_PTHREAD(pthread_setaffinity_np(pthread_self(), sizeof(set), &set));
     ctx->t2_cpu_observed = sched_getcpu();
-    atomic_store_explicit(&ctx->writer_active, 1, memory_order_release);
-    pthread_barrier_wait(&ctx->barrier);
+    CHECK_BARRIER_WAIT(&ctx->barrier);
 
     uint64_t seq = 100ULL;
     while (!atomic_load_explicit(&ctx->stop_flag, memory_order_acquire)) {
@@ -741,21 +865,24 @@ static void *integrity_writer_thread(void *arg) {
 }
 
 static void run_integrity_2t(
-    int       iters,
-    int       core_t1,
-    int       core_t2,
-    uint64_t *out_temporal_errs,
-    uint64_t *out_kv_errs,
-    uint64_t *out_kv_updates,
-    uint64_t *out_writer_commits,
-    uint64_t *out_reader_while_active,
-    int      *out_distinct_cores,
-    int      *out_t1_cpu,
-    int      *out_t2_cpu
+    int                iters,
+    int                core_t1,
+    int                core_t2,
+    uint64_t          *out_temporal_errs,
+    uint64_t          *out_kv_errs,
+    uint64_t          *out_kv_updates,
+    SubwindowProgress *out_sw,
+    int               *out_distinct_cores,
+    int               *out_t1_cpu,
+    int               *out_t2_cpu
 ) {
     IpsC11State *caches = ips_c11_create(128u, 64u, 64u, 64u, 64u);
     Level2Engine *l2 = level2_create(L2_VAR_AR_I16, 0.5f);
     Level3Engine *l3 = level3_create(L3_VAR_ATTN, L3_NUM_CALIBRATED, 0.5f);
+    if (!caches || !l2 || !l3) {
+        fprintf(stderr, "Failed to allocate integrity_2t fixtures\n");
+        exit(1);
+    }
     setup_l2_engine(l2, BENCH_SEED + 11ULL);
     setup_l3_engine(l3, BENCH_SEED + 22ULL);
 
@@ -776,16 +903,20 @@ static void run_integrity_2t(
     ctx.l2 = l2;
     ctx.l3 = l3;
     ctx.core_t2 = core_t2;
-    pthread_barrier_init(&ctx.barrier, NULL, 2);
-    atomic_init(&ctx.writer_active, 0);
+    ctx.t2_cpu_observed = -1;
+    CHECK_PTHREAD(pthread_barrier_init(&ctx.barrier, NULL, 2));
     atomic_init(&ctx.stop_flag, 0);
     atomic_init(&ctx.writer_commits, 0ULL);
 
     pthread_t th2;
-    pthread_create(&th2, NULL, integrity_writer_thread, &ctx);
+    CHECK_PTHREAD(pthread_create(&th2, NULL, integrity_writer_thread, &ctx));
 
     *out_t1_cpu = sched_getcpu();
-    pthread_barrier_wait(&ctx.barrier);
+    CHECK_BARRIER_WAIT(&ctx.barrier);
+
+    while (atomic_load_explicit(&ctx.writer_commits, memory_order_acquire) == 0ULL) {
+        sched_yield();
+    }
 
     uint64_t temporal_prev_seq[32];
     uint64_t kv_prev_seq[32];
@@ -795,12 +926,14 @@ static void run_integrity_2t(
     uint64_t temporal_errs = 0ULL;
     uint64_t kv_errs = 0ULL;
     uint64_t kv_updates = 0ULL;
-    uint64_t active_iters = 0ULL;
+
+    SubwindowProgress sw;
+    int sw_idx = 0, sw_next_end = 0;
+    sw_init(&sw, iters, &sw_idx, &sw_next_end);
+    uint64_t c0 = atomic_load_explicit(&ctx.writer_commits, memory_order_acquire);
+    uint64_t sw_prev_c = c0;
 
     for (int it = 0; it < iters; it++) {
-        if (atomic_load_explicit(&ctx.writer_active, memory_order_acquire) == 1) {
-            active_iters++;
-        }
 
         /* 1. CanIdTripleBuf check on partner slots 16..31 */
         uint32_t slot = 16u + (uint32_t)(it % L3_NUM_PARTNERS);
@@ -859,17 +992,21 @@ static void run_integrity_2t(
                 }
             }
         }
+        if (it + 1 == sw_next_end) {
+            sw_record_tick(&sw, it + 1, iters, &sw_idx, &sw_next_end, &sw_prev_c, &ctx.writer_commits);
+        }
     }
 
+    uint64_t c1 = atomic_load_explicit(&ctx.writer_commits, memory_order_acquire);
+    sw_finalize(&sw, c1 - c0);
     atomic_store_explicit(&ctx.stop_flag, 1, memory_order_release);
-    pthread_join(th2, NULL);
-    pthread_barrier_destroy(&ctx.barrier);
+    CHECK_PTHREAD(pthread_join(th2, NULL));
+    CHECK_PTHREAD(pthread_barrier_destroy(&ctx.barrier));
 
     *out_temporal_errs = temporal_errs;
     *out_kv_errs = kv_errs;
     *out_kv_updates = kv_updates;
-    *out_writer_commits = atomic_load_explicit(&ctx.writer_commits, memory_order_acquire);
-    *out_reader_while_active = active_iters;
+    *out_sw = sw;
     *out_t2_cpu = ctx.t2_cpu_observed;
     *out_distinct_cores = (*out_t1_cpu >= 0 && *out_t2_cpu >= 0 && *out_t1_cpu != *out_t2_cpu) ? 1 : 0;
     (void)core_t1;
@@ -901,7 +1038,6 @@ typedef struct {
     const CanKey8    *bf_pool;
     uint64_t          seq_start;
     pthread_barrier_t barrier;
-    _Atomic int       writer_active;
     _Atomic int       stop_flag;
     _Atomic uint64_t  writer_commits;
     int               t2_cpu_observed;
@@ -913,10 +1049,9 @@ static void *contended_writer_thread(void *arg) {
     cpu_set_t set;
     CPU_ZERO(&set);
     CPU_SET(ctx->core_t2, &set);
-    pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+    CHECK_PTHREAD(pthread_setaffinity_np(pthread_self(), sizeof(set), &set));
     ctx->t2_cpu_observed = sched_getcpu();
-    atomic_store_explicit(&ctx->writer_active, 1, memory_order_release);
-    pthread_barrier_wait(&ctx->barrier);
+    CHECK_BARRIER_WAIT(&ctx->barrier);
 
     uint64_t seq = ctx->seq_start;
     uint64_t iter = 0ULL;
@@ -978,6 +1113,35 @@ static void print_stats_json(FILE *f, const LatencyStats *s) {
     );
 }
 
+static void print_optional_stats_json(FILE *f, const char *key, const LatencyStats *s, size_t n) {
+    if (n == 0u) {
+        fprintf(f,
+            "\"%s\": { \"n_samples\": 0, \"mean_ns\": null, \"p50_ns\": null, "
+            "\"p95_ns\": null, \"p99_ns\": null, \"p99_9_ns\": null, \"max_ns\": null }",
+            key
+        );
+    } else {
+        fprintf(f, "\"%s\": { \"n_samples\": %zu, ", key, n);
+        print_stats_json(f, s);
+        fprintf(f, " }");
+    }
+}
+
+static void print_subwindow_fields_json(FILE *f, const SubwindowProgress *sw) {
+    fprintf(f,
+        "\"writer_commits_during_reader\": %llu, "
+        "\"subwindows_total\": %d, "
+        "\"subwindows_with_writer_progress\": %d, "
+        "\"writer_commits_per_subwindow_min\": %llu, "
+        "\"writer_commits_per_subwindow_max\": %llu",
+        (unsigned long long)sw->commits_total,
+        sw->total,
+        sw->with_progress,
+        (unsigned long long)sw->commits_min,
+        (unsigned long long)sw->commits_max
+    );
+}
+
 static void print_misses_json(FILE *f, const EnvelopeMisses *m) {
     fprintf(f,
         "\"misses\": { \"wire_raw\": %llu, \"code_hw_0us\": %llu, "
@@ -1004,6 +1168,7 @@ int main(int argc, char **argv) {
     cfg.core_t2_req = -1;
     cfg.mlock_req = 0;
     cfg.rt_fifo_req = 0;
+    cfg.allow_single_core = 0;
     cfg.output_path = NULL;
 
     for (int i = 1; i < argc; i++) {
@@ -1050,6 +1215,8 @@ int main(int argc, char **argv) {
             if (!parse_int_range(argv[++i], 0, 99, &cfg.rt_fifo_req)) {
                 fprintf(stderr, "Invalid --rt-fifo\n"); return 1;
             }
+        } else if (strcmp(argv[i], "--allow-single-core") == 0) {
+            cfg.allow_single_core = 1;
         } else if (strcmp(argv[i], "--output") == 0 && i + 1 < argc) {
             cfg.output_path = argv[++i];
         } else {
@@ -1076,6 +1243,15 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (!cfg.allow_single_core && n_avail < 2) {
+        fprintf(stderr,
+            "Error: integrity_2t and contended benchmarks require >= 2 CPUs in sched_getaffinity mask (found %d). "
+            "Pass --allow-single-core only for non-multicore smoke tests.\n",
+            n_avail
+        );
+        return 1;
+    }
+
     int core_t1 = cfg.core_t1_req;
     if (core_t1 < 0) {
         core_t1 = avail_cpus[n_avail - 1];
@@ -1097,10 +1273,19 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (!cfg.allow_single_core && core_t1 == core_t2) {
+        fprintf(stderr,
+            "Error: --core-t1 (%d) and --core-t2 (%d) must be distinct unless --allow-single-core is passed.\n",
+            core_t1, core_t2
+        );
+        return 1;
+    }
+    const int require_distinct = !cfg.allow_single_core;
+
     cpu_set_t t1_set;
     CPU_ZERO(&t1_set);
     CPU_SET(core_t1, &t1_set);
-    pthread_setaffinity_np(pthread_self(), sizeof(t1_set), &t1_set);
+    CHECK_PTHREAD(pthread_setaffinity_np(pthread_self(), sizeof(t1_set), &t1_set));
     int t1_cpu_observed = sched_getcpu();
 
     int rt_fifo_active = 0;
@@ -1140,8 +1325,10 @@ int main(int argc, char **argv) {
     CanKey8 bf_pool[BLOCK_FULL_POOL_SIZE];
     CanKey8 k_miss_d4, k_write_d4, k_miss_d7, k_write_d7;
     int set_overlap_verified = 0;
+    uint32_t d7_set_idx = 0u;
     if (!build_cache_pools_and_overlap(
-            allow_pool, bf_pool, &k_miss_d4, &k_write_d4, &k_miss_d7, &k_write_d7, &set_overlap_verified)) {
+            allow_pool, bf_pool, &k_miss_d4, &k_write_d4, &k_miss_d7, &k_write_d7,
+            &set_overlap_verified, &d7_set_idx)) {
         fprintf(stderr, "Failed to construct non-evicting cache pools or verify set overlap\n");
         return 1;
     }
@@ -1167,8 +1354,10 @@ int main(int argc, char **argv) {
     /* Traffic pool for L0 */
     uint8_t *traffic_u8 = (uint8_t *)malloc((size_t)TRAFFIC_POOL_SIZE * 5u);
     double *per_call_buf = (double *)malloc((size_t)cfg.n_samples * sizeof(double));
+    double *per_call_buf_a = (double *)malloc((size_t)cfg.n_samples * sizeof(double));
+    double *per_call_buf_b = (double *)malloc((size_t)cfg.n_samples * sizeof(double));
     double *batch_buf = (double *)malloc((size_t)cfg.batches * sizeof(double));
-    if (!traffic_u8 || !per_call_buf || !batch_buf) {
+    if (!traffic_u8 || !per_call_buf || !per_call_buf_a || !per_call_buf_b || !batch_buf) {
         fprintf(stderr, "Failed to allocate sample buffers\n");
         return 1;
     }
@@ -1188,14 +1377,61 @@ int main(int argc, char **argv) {
         atomic_is_lock_free(&l3_attn->kv_cache[0].ready_idx) &&
         atomic_is_lock_free(&l3_attn->suspect_masked[0]);
 
-    /* 3. Prefault + optional mlockall + baseline getrusage */
+    /* 3. Prefault all fixture & sample buffers (strictly single-threaded) + optional mlockall */
     long page_sz_l = sysconf(_SC_PAGESIZE);
     size_t page_sz = (page_sz_l > 0) ? (size_t)page_sz_l : 4096u;
-    prefault_region(per_call_buf, (size_t)cfg.n_samples * sizeof(double), page_sz);
-    prefault_region(batch_buf, (size_t)cfg.batches * sizeof(double), page_sz);
-    prefault_region(traffic_u8, (size_t)TRAFFIC_POOL_SIZE * 5u, page_sz);
-    prefault_region(l0_s512->nodes, (size_t)l0_s512->total_nodes * sizeof(QuantIFNode), page_sz);
-    prefault_region(l0_s16384->nodes, (size_t)l0_s16384->total_nodes * sizeof(QuantIFNode), page_sz);
+    PrefaultTracker pf;
+    memset(&pf, 0, sizeof(pf));
+
+    /* Sample & traffic buffers */
+    prefault_rw(&pf, per_call_buf, (size_t)cfg.n_samples * sizeof(double), page_sz);
+    prefault_rw(&pf, per_call_buf_a, (size_t)cfg.n_samples * sizeof(double), page_sz);
+    prefault_rw(&pf, per_call_buf_b, (size_t)cfg.n_samples * sizeof(double), page_sz);
+    prefault_rw(&pf, batch_buf, (size_t)cfg.batches * sizeof(double), page_sz);
+    prefault_rw(&pf, traffic_u8, (size_t)TRAFFIC_POOL_SIZE * 5u, page_sz);
+
+    /* Level 0 models */
+    prefault_rw(&pf, l0_s512, sizeof(QuantIForestModel), page_sz);
+    prefault_rw(&pf, l0_s512->tree_offsets, (size_t)l0_s512->n_trees * sizeof(uint32_t), page_sz);
+    prefault_rw(&pf, l0_s512->nodes, (size_t)l0_s512->total_nodes * sizeof(QuantIFNode), page_sz);
+    prefault_rw(&pf, l0_s16384, sizeof(QuantIForestModel), page_sz);
+    prefault_rw(&pf, l0_s16384->tree_offsets, (size_t)l0_s16384->n_trees * sizeof(uint32_t), page_sz);
+    prefault_rw(&pf, l0_s16384->nodes, (size_t)l0_s16384->total_nodes * sizeof(QuantIFNode), page_sz);
+
+    /* C11 caches, temporal state & rings */
+    prefault_ro(&pf, caches, sizeof(IpsC11State), page_sz);
+    prefault_cache_table(&pf, &caches->cache2_allow, page_sz);
+    prefault_cache_table(&pf, &caches->cache2_block_prefix, page_sz);
+    prefault_cache_table(&pf, &caches->cache2_block_full, page_sz);
+    prefault_cache_table(&pf, &caches->cache1_quarantine, page_sz);
+    prefault_rw(&pf, caches->authoritative_state, (size_t)caches->max_id_slots * sizeof(CanIdTemporalState), page_sz);
+    prefault_ro(&pf, caches->triple_bufs, (size_t)caches->max_id_slots * sizeof(CanIdTripleBuf), page_sz);
+    prefault_spsc_ring(&pf, &caches->ring_t1_to_t2, page_sz);
+    prefault_spsc_ring(&pf, &caches->ring_t2_to_t3, page_sz);
+    prefault_spsc_ring(&pf, &caches->ring_t3_to_t2, page_sz);
+
+    /* Level 1 & Level 2 */
+    prefault_rw(&pf, l1, sizeof(Level1Engine), page_sz);
+    prefault_rw(&pf, l2, sizeof(Level2Engine), page_sz);
+    prefault_rw(&pf, l2->histories, (size_t)IPS_MAX_CAN_ID_SLOTS * sizeof(L2IdHistory), page_sz);
+    prefault_rw(&pf, l2->cal_params, (size_t)IPS_MAX_CAN_ID_SLOTS * sizeof(L2IdCalParams), page_sz);
+    if (l2->ar_i16) prefault_rw(&pf, l2->ar_i16, (size_t)IPS_MAX_CAN_ID_SLOTS * sizeof(L2ArI16Weights), page_sz);
+
+    /* Level 3 (ATTN & LINEAR) */
+    Level3Engine *l3_list[2] = { l3_attn, l3_linear };
+    for (int li = 0; li < 2; li++) {
+        Level3Engine *le = l3_list[li];
+        prefault_ro(&pf, le, sizeof(Level3Engine), page_sz);
+        prefault_ro(&pf, le->kv_cache, (size_t)IPS_MAX_CAN_ID_SLOTS * sizeof(PerIdKvTripleBuf), page_sz);
+        prefault_ro(&pf, le->suspect_masked, (size_t)IPS_MAX_CAN_ID_SLOTS * sizeof(_Atomic uint8_t), page_sz);
+        prefault_rw(&pf, le->t1_local_suspect_until_ns, (size_t)IPS_MAX_CAN_ID_SLOTS * sizeof(uint64_t), page_sz);
+        prefault_rw(&pf, le->last_committed_seq, (size_t)IPS_MAX_CAN_ID_SLOTS * sizeof(uint64_t), page_sz);
+        prefault_rw(&pf, le->slot_stats, (size_t)IPS_MAX_CAN_ID_SLOTS * sizeof(L3SlotStats), page_sz);
+        prefault_rw(&pf, le->cal_params, (size_t)IPS_MAX_CAN_ID_SLOTS * sizeof(L3IdCalParams), page_sz);
+        prefault_rw(&pf, le->l3_slot_map, (size_t)IPS_MAX_CAN_ID_SLOTS * sizeof(int16_t), page_sz);
+        if (le->attn_weights) prefault_rw(&pf, le->attn_weights, (size_t)le->max_calibrated * sizeof(L3AttnIdWeights), page_sz);
+        if (le->linear_weights) prefault_rw(&pf, le->linear_weights, (size_t)le->max_calibrated * sizeof(L3LinearIdWeights), page_sz);
+    }
 
     int mlock_active = 0;
     if (cfg.mlock_req) {
@@ -1230,15 +1466,20 @@ int main(int argc, char **argv) {
      * 2. integrity_2t (outside timing)
      * ======================================================================== */
     uint64_t integ_temp_errs = 0, integ_kv_errs = 0, integ_kv_upd = 0;
-    uint64_t integ_w_commits = 0, integ_r_active = 0;
+    SubwindowProgress integ_sw;
     int integ_distinct = 0, integ_t1_cpu = -1, integ_t2_cpu = -1;
     run_integrity_2t(
         cfg.integrity_iters, core_t1, core_t2,
         &integ_temp_errs, &integ_kv_errs, &integ_kv_upd,
-        &integ_w_commits, &integ_r_active,
+        &integ_sw,
         &integ_distinct, &integ_t1_cpu, &integ_t2_cpu
     );
-    int integrity_ok = (integ_temp_errs == 0ULL && integ_kv_errs == 0ULL && integ_kv_upd > 0ULL);
+    int integrity_ok = (integ_temp_errs == 0ULL &&
+                        integ_kv_errs == 0ULL &&
+                        integ_kv_upd > 0ULL &&
+                        integ_sw.commits_total > 0ULL &&
+                        integ_sw.with_progress > 0 &&
+                        (!require_distinct || integ_distinct));
 
     /* ========================================================================
      * 3..13. Microkernels (per_call_ns + batch_amortized_ns)
@@ -1913,14 +2154,14 @@ int main(int argc, char **argv) {
     c_pa.l2 = l2;
     c_pa.l3 = l3_attn;
     c_pa.seq_start = g_seq;
-    pthread_barrier_init(&c_pa.barrier, NULL, 2);
-    atomic_init(&c_pa.writer_active, 0);
+    c_pa.t2_cpu_observed = -1;
+    CHECK_PTHREAD(pthread_barrier_init(&c_pa.barrier, NULL, 2));
     atomic_init(&c_pa.stop_flag, 0);
     atomic_init(&c_pa.writer_commits, 0ULL);
 
     pthread_t th_pa;
-    pthread_create(&th_pa, NULL, contended_writer_thread, &c_pa);
-    pthread_barrier_wait(&c_pa.barrier);
+    CHECK_PTHREAD(pthread_create(&th_pa, NULL, contended_writer_thread, &c_pa));
+    CHECK_BARRIER_WAIT(&c_pa.barrier);
 
     for (int i = 0; i < cfg.warmup; i++) {
         int32_t s = i % L3_NUM_CALIBRATED;
@@ -1932,11 +2173,14 @@ int main(int argc, char **argv) {
         sched_yield();
     }
     uint64_t cpa_seq0 = l3_attn->kv_cache[16].buf[l3_attn->kv_cache[16].read_idx].frame_seq;
+    SubwindowProgress cpa_sw;
+    int cpa_sw_idx = 0, cpa_sw_next = 0;
+    sw_init(&cpa_sw, cfg.n_samples, &cpa_sw_idx, &cpa_sw_next);
     uint64_t cpa_c0 = atomic_load_explicit(&c_pa.writer_commits, memory_order_acquire);
-    uint64_t cpa_avail = 0ULL, cpa_active_iters = 0ULL;
+    uint64_t cpa_sw_prev = cpa_c0;
+    uint64_t cpa_avail = 0ULL;
     uint8_t cpa_vp_min = 255u;
     for (int i = 0; i < cfg.n_samples; i++) {
-        if (atomic_load_explicit(&c_pa.writer_active, memory_order_acquire) == 1) cpa_active_iters++;
         int32_t s = i % L3_NUM_CALIBRATED;
         uint16_t cid = (uint16_t)(0x100 + s);
         atomic_signal_fence(memory_order_seq_cst);
@@ -1949,21 +2193,25 @@ int main(int argc, char **argv) {
         cpa_avail += r3.l3_available;
         if (r3.valid_partners_count < cpa_vp_min) cpa_vp_min = r3.valid_partners_count;
         sink ^= (uint64_t)(r1.g_eff + r3.valid_partners_count);
+        if (i + 1 == cpa_sw_next) {
+            sw_record_tick(&cpa_sw, i + 1, cfg.n_samples, &cpa_sw_idx, &cpa_sw_next, &cpa_sw_prev, &c_pa.writer_commits);
+        }
     }
     uint64_t cpa_c1 = atomic_load_explicit(&c_pa.writer_commits, memory_order_acquire);
+    sw_finalize(&cpa_sw, cpa_c1 - cpa_c0);
     uint64_t cpa_seq1 = l3_attn->kv_cache[16].buf[l3_attn->kv_cache[16].read_idx].frame_seq;
     atomic_store_explicit(&c_pa.stop_flag, 1, memory_order_release);
-    pthread_join(th_pa, NULL);
-    pthread_barrier_destroy(&c_pa.barrier);
+    CHECK_PTHREAD(pthread_join(th_pa, NULL));
+    CHECK_PTHREAD(pthread_barrier_destroy(&c_pa.barrier));
     g_seq = c_pa.seq_end;
 
-    uint64_t cpa_w_commits = cpa_c1 - cpa_c0;
     uint64_t cpa_upd_obs = (cpa_seq1 > cpa_seq0) ? (cpa_seq1 - cpa_seq0) : 0ULL;
     int cpa_distinct = (t1_cpu_observed >= 0 && c_pa.t2_cpu_observed >= 0 && t1_cpu_observed != c_pa.t2_cpu_observed);
-    int gate_cpa = (cpa_avail == (uint64_t)cfg.n_samples &&
+    int gate_cpa = ((!require_distinct || cpa_distinct) &&
+                    cpa_avail == (uint64_t)cfg.n_samples &&
                     cpa_vp_min == L3_NUM_PARTNERS &&
-                    cpa_w_commits > 0ULL &&
-                    cpa_active_iters == (uint64_t)cfg.n_samples &&
+                    cpa_sw.commits_total > 0ULL &&
+                    cpa_sw.with_progress > 0 &&
                     cpa_upd_obs > 0ULL);
     all_gates_passed &= gate_cpa;
     LatencyStats s_cpa = compute_stats(per_call_buf, (size_t)cfg.n_samples);
@@ -1983,14 +2231,14 @@ int main(int argc, char **argv) {
     c_d4.l3 = l3_attn;
     c_d4.k_write_d4 = k_write_d4;
     c_d4.seq_start = g_seq;
-    pthread_barrier_init(&c_d4.barrier, NULL, 2);
-    atomic_init(&c_d4.writer_active, 0);
+    c_d4.t2_cpu_observed = -1;
+    CHECK_PTHREAD(pthread_barrier_init(&c_d4.barrier, NULL, 2));
     atomic_init(&c_d4.stop_flag, 0);
     atomic_init(&c_d4.writer_commits, 0ULL);
 
     pthread_t th_d4;
-    pthread_create(&th_d4, NULL, contended_writer_thread, &c_d4);
-    pthread_barrier_wait(&c_d4.barrier);
+    CHECK_PTHREAD(pthread_create(&th_d4, NULL, contended_writer_thread, &c_d4));
+    CHECK_BARRIER_WAIT(&c_d4.barrier);
 
     for (int i = 0; i < cfg.warmup; i++) {
         IpsLookupResult r_bp = ips_c11_lookup_block_prefix(caches, k_miss_d4.can_id, k_miss_d4.d8, BENCH_NOW_NS);
@@ -2003,12 +2251,16 @@ int main(int argc, char **argv) {
         sched_yield();
     }
     uint64_t cd4_seq0 = caches->triple_bufs[0].buf[caches->triple_bufs[0].read_idx].last_committed_seq;
+    SubwindowProgress cd4_sw;
+    int cd4_sw_idx = 0, cd4_sw_next = 0;
+    sw_init(&cd4_sw, cfg.n_samples, &cd4_sw_idx, &cd4_sw_next);
     uint64_t cd4_c0 = atomic_load_explicit(&c_d4.writer_commits, memory_order_acquire);
-    uint64_t cd4_allow = 0ULL, cd4_l0 = 0ULL, cd4_pref_fc = 0ULL;
-    uint64_t cd4_cnt_pref = 0ULL, cd4_cnt_allow = 0ULL, cd4_active = 0ULL;
+    uint64_t cd4_sw_prev = cd4_c0;
+    uint64_t cd4_bp_hits = 0ULL, cd4_allow = 0ULL, cd4_l0 = 0ULL, cd4_pref_fc = 0ULL;
+    uint64_t cd4_cnt_pref = 0ULL, cd4_cnt_allow = 0ULL;
+    size_t cd4_full_n = 0u, cd4_early_n = 0u;
 
     for (int i = 0; i < cfg.n_samples; i++) {
-        if (atomic_load_explicit(&c_d4.writer_active, memory_order_acquire) == 1) cd4_active++;
         const uint8_t *x = traffic_u8 + (size_t)(i % TRAFFIC_POOL_SIZE) * 5u;
         atomic_signal_fence(memory_order_seq_cst);
         uint64_t t0 = now_monotonic_raw_ns();
@@ -2016,8 +2268,17 @@ int main(int argc, char **argv) {
         if (r_bp.hit || r_bp.contended) {
             uint64_t t1 = now_monotonic_raw_ns();
             atomic_signal_fence(memory_order_seq_cst);
-            per_call_buf[i] = (double)(t1 - t0);
-            if (r_bp.contended) { cd4_cnt_pref++; cd4_pref_fc++; }
+            double dt = (double)(t1 - t0);
+            per_call_buf[i] = dt;
+            if (r_bp.hit) cd4_bp_hits++;
+            if (r_bp.contended) {
+                cd4_cnt_pref++;
+                cd4_pref_fc++;
+                per_call_buf_b[cd4_early_n++] = dt;
+            }
+            if (i + 1 == cd4_sw_next) {
+                sw_record_tick(&cd4_sw, i + 1, cfg.n_samples, &cd4_sw_idx, &cd4_sw_next, &cd4_sw_prev, &c_d4.writer_commits);
+            }
             continue;
         }
         int lq = ips_c11_t1_quarantine_check(caches, k_miss_d4.can_id, k_miss_d4.d8, BENCH_NOW_NS);
@@ -2031,34 +2292,46 @@ int main(int argc, char **argv) {
         }
         uint64_t t1 = now_monotonic_raw_ns();
         atomic_signal_fence(memory_order_seq_cst);
-        per_call_buf[i] = (double)(t1 - t0);
+        double dt = (double)(t1 - t0);
+        per_call_buf[i] = dt;
 
         if (r_al.contended) cd4_cnt_allow++;
-        if (r_al.hit) cd4_allow++;
-        else cd4_l0++;
+        if (r_al.hit) {
+            cd4_allow++;
+        } else {
+            cd4_l0++;
+            per_call_buf_a[cd4_full_n++] = dt;
+        }
         (void)lq;
         (void)r_q;
         sink ^= (uint64_t)(d + rb2.ready + rb3.l3_available);
+        if (i + 1 == cd4_sw_next) {
+            sw_record_tick(&cd4_sw, i + 1, cfg.n_samples, &cd4_sw_idx, &cd4_sw_next, &cd4_sw_prev, &c_d4.writer_commits);
+        }
     }
     uint64_t cd4_c1 = atomic_load_explicit(&c_d4.writer_commits, memory_order_acquire);
+    sw_finalize(&cd4_sw, cd4_c1 - cd4_c0);
     uint64_t cd4_seq1 = caches->triple_bufs[0].buf[caches->triple_bufs[0].read_idx].last_committed_seq;
     atomic_store_explicit(&c_d4.stop_flag, 1, memory_order_release);
-    pthread_join(th_d4, NULL);
-    pthread_barrier_destroy(&c_d4.barrier);
+    CHECK_PTHREAD(pthread_join(th_d4, NULL));
+    CHECK_PTHREAD(pthread_barrier_destroy(&c_d4.barrier));
     g_seq = c_d4.seq_end;
 
-    uint64_t cd4_w_commits = cd4_c1 - cd4_c0;
     uint64_t cd4_upd_obs = (cd4_seq1 > cd4_seq0) ? (cd4_seq1 - cd4_seq0) : 0ULL;
     int cd4_distinct = (t1_cpu_observed >= 0 && c_d4.t2_cpu_observed >= 0 && t1_cpu_observed != c_d4.t2_cpu_observed);
-    int gate_cd4 = (cd4_allow == 0ULL &&
+    int gate_cd4 = ((!require_distinct || cd4_distinct) &&
+                    cd4_bp_hits == 0ULL &&
+                    cd4_allow == 0ULL &&
                     set_overlap_verified &&
                     (cd4_l0 + cd4_pref_fc == (uint64_t)cfg.n_samples) &&
                     cd4_l0 > 0ULL &&
-                    cd4_w_commits > 0ULL &&
-                    cd4_active == (uint64_t)cfg.n_samples &&
+                    cd4_sw.commits_total > 0ULL &&
+                    cd4_sw.with_progress > 0 &&
                     cd4_upd_obs > 0ULL);
     all_gates_passed &= gate_cd4;
     LatencyStats s_cd4 = compute_stats(per_call_buf, (size_t)cfg.n_samples);
+    LatencyStats s_cd4_full = compute_stats(per_call_buf_a, cd4_full_n);
+    LatencyStats s_cd4_early = compute_stats(per_call_buf_b, cd4_early_n);
     EnvelopeMisses m_cd4 = count_misses(per_call_buf, (size_t)cfg.n_samples,
         ENV_WIRE_D4_NS, ENV_HW0_D4_NS, ENV_HW2_D4_NS, ENV_HW10_D4_NS);
 
@@ -2070,14 +2343,14 @@ int main(int argc, char **argv) {
     c_d7a.caches = caches;
     c_d7a.k_write_d7 = k_write_d7;
     c_d7a.seq_start = g_seq;
-    pthread_barrier_init(&c_d7a.barrier, NULL, 2);
-    atomic_init(&c_d7a.writer_active, 0);
+    c_d7a.t2_cpu_observed = -1;
+    CHECK_PTHREAD(pthread_barrier_init(&c_d7a.barrier, NULL, 2));
     atomic_init(&c_d7a.stop_flag, 0);
     atomic_init(&c_d7a.writer_commits, 0ULL);
 
     pthread_t th_d7a;
-    pthread_create(&th_d7a, NULL, contended_writer_thread, &c_d7a);
-    pthread_barrier_wait(&c_d7a.barrier);
+    CHECK_PTHREAD(pthread_create(&th_d7a, NULL, contended_writer_thread, &c_d7a));
+    CHECK_BARRIER_WAIT(&c_d7a.barrier);
 
     for (int i = 0; i < cfg.warmup; i++) {
         IpsLookupResult r_bf = ips_c11_lookup_block_full(caches, k_miss_d7.can_id, k_miss_d7.d8, BENCH_NOW_NS);
@@ -2086,10 +2359,16 @@ int main(int argc, char **argv) {
     while (atomic_load_explicit(&c_d7a.writer_commits, memory_order_acquire) == 0ULL) {
         sched_yield();
     }
+    uint32_t cd7a_sv0[IPS_CACHE_WAYS], cd7a_sv1[IPS_CACHE_WAYS];
+    read_cache_set_seq_vers(&caches->cache2_block_full, d7_set_idx, cd7a_sv0);
+    SubwindowProgress cd7a_sw;
+    int cd7a_sw_idx = 0, cd7a_sw_next = 0;
+    sw_init(&cd7a_sw, cfg.n_samples, &cd7a_sw_idx, &cd7a_sw_next);
     uint64_t cd7a_c0 = atomic_load_explicit(&c_d7a.writer_commits, memory_order_acquire);
-    uint64_t cd7a_bf_hits = 0ULL, cd7a_audits = 0ULL, cd7a_cnt = 0ULL, cd7a_active = 0ULL;
+    uint64_t cd7a_sw_prev = cd7a_c0;
+    uint64_t cd7a_bf_hits = 0ULL, cd7a_audits = 0ULL, cd7a_cnt = 0ULL;
+    size_t cd7a_aud_n = 0u, cd7a_early_n = 0u;
     for (int i = 0; i < cfg.n_samples; i++) {
-        if (atomic_load_explicit(&c_d7a.writer_active, memory_order_acquire) == 1) cd7a_active++;
         uint32_t expected_suf = (i % 20 == 0) ? (miss_d7_suf ^ 0x1u) : miss_d7_suf;
         atomic_signal_fence(memory_order_seq_cst);
         uint64_t t0 = now_monotonic_raw_ns();
@@ -2097,9 +2376,16 @@ int main(int argc, char **argv) {
         if (r_bf.hit || r_bf.contended) {
             uint64_t t1 = now_monotonic_raw_ns();
             atomic_signal_fence(memory_order_seq_cst);
-            per_call_buf[i] = (double)(t1 - t0);
+            double dt = (double)(t1 - t0);
+            per_call_buf[i] = dt;
             if (r_bf.hit) cd7a_bf_hits++;
-            if (r_bf.contended) cd7a_cnt++;
+            if (r_bf.contended) {
+                cd7a_cnt++;
+                per_call_buf_b[cd7a_early_n++] = dt;
+            }
+            if (i + 1 == cd7a_sw_next) {
+                sw_record_tick(&cd7a_sw, i + 1, cfg.n_samples, &cd7a_sw_idx, &cd7a_sw_next, &cd7a_sw_prev, &c_d7a.writer_commits);
+            }
             continue;
         }
         uint32_t rx_suf = ips_pack_suffix24(k_miss_d7.d8 + 5);
@@ -2108,27 +2394,41 @@ int main(int argc, char **argv) {
         }
         uint64_t t1 = now_monotonic_raw_ns();
         atomic_signal_fence(memory_order_seq_cst);
-        per_call_buf[i] = (double)(t1 - t0);
+        double dt = (double)(t1 - t0);
+        per_call_buf[i] = dt;
+        per_call_buf_a[cd7a_aud_n++] = dt;
         cd7a_audits++;
         sink ^= rx_suf;
+        if (i + 1 == cd7a_sw_next) {
+            sw_record_tick(&cd7a_sw, i + 1, cfg.n_samples, &cd7a_sw_idx, &cd7a_sw_next, &cd7a_sw_prev, &c_d7a.writer_commits);
+        }
     }
     uint64_t cd7a_c1 = atomic_load_explicit(&c_d7a.writer_commits, memory_order_acquire);
+    sw_finalize(&cd7a_sw, cd7a_c1 - cd7a_c0);
+    read_cache_set_seq_vers(&caches->cache2_block_full, d7_set_idx, cd7a_sv1);
     atomic_store_explicit(&c_d7a.stop_flag, 1, memory_order_release);
-    pthread_join(th_d7a, NULL);
-    pthread_barrier_destroy(&c_d7a.barrier);
+    CHECK_PTHREAD(pthread_join(th_d7a, NULL));
+    CHECK_PTHREAD(pthread_barrier_destroy(&c_d7a.barrier));
     g_seq = c_d7a.seq_end;
     ips_c11_t1_quarantine_clear_key(caches, k_miss_d7.can_id, k_miss_d7.d8);
 
-    uint64_t cd7a_w_commits = cd7a_c1 - cd7a_c0;
+    uint64_t cd7a_upd_obs = 0ULL;
+    for (uint32_t w = 0u; w < IPS_CACHE_WAYS; w++) {
+        cd7a_upd_obs += (uint64_t)((uint32_t)(cd7a_sv1[w] - cd7a_sv0[w]) >> 1);
+    }
     int cd7a_distinct = (t1_cpu_observed >= 0 && c_d7a.t2_cpu_observed >= 0 && t1_cpu_observed != c_d7a.t2_cpu_observed);
-    int gate_cd7a = (cd7a_bf_hits == 0ULL &&
+    int gate_cd7a = ((!require_distinct || cd7a_distinct) &&
+                     cd7a_bf_hits == 0ULL &&
                      set_overlap_verified &&
                      (cd7a_audits + cd7a_cnt == (uint64_t)cfg.n_samples) &&
                      cd7a_audits > 0ULL &&
-                     cd7a_w_commits > 0ULL &&
-                     cd7a_active == (uint64_t)cfg.n_samples);
+                     cd7a_sw.commits_total > 0ULL &&
+                     cd7a_sw.with_progress > 0 &&
+                     cd7a_upd_obs > 0ULL);
     all_gates_passed &= gate_cd7a;
     LatencyStats s_cd7a = compute_stats(per_call_buf, (size_t)cfg.n_samples);
+    LatencyStats s_cd7a_aud = compute_stats(per_call_buf_a, cd7a_aud_n);
+    LatencyStats s_cd7a_early = compute_stats(per_call_buf_b, cd7a_early_n);
     EnvelopeMisses m_cd7a = count_misses(per_call_buf, (size_t)cfg.n_samples,
         ENV_WIRE_D7_NS, ENV_HW0_D7_NS, ENV_HW2_D7_NS, ENV_HW10_D7_NS);
 
@@ -2141,14 +2441,14 @@ int main(int argc, char **argv) {
     c_d7b.caches = caches;
     c_d7b.bf_pool = bf_pool;
     c_d7b.seq_start = g_seq;
-    pthread_barrier_init(&c_d7b.barrier, NULL, 2);
-    atomic_init(&c_d7b.writer_active, 0);
+    c_d7b.t2_cpu_observed = -1;
+    CHECK_PTHREAD(pthread_barrier_init(&c_d7b.barrier, NULL, 2));
     atomic_init(&c_d7b.stop_flag, 0);
     atomic_init(&c_d7b.writer_commits, 0ULL);
 
     pthread_t th_d7b;
-    pthread_create(&th_d7b, NULL, contended_writer_thread, &c_d7b);
-    pthread_barrier_wait(&c_d7b.barrier);
+    CHECK_PTHREAD(pthread_create(&th_d7b, NULL, contended_writer_thread, &c_d7b));
+    CHECK_BARRIER_WAIT(&c_d7b.barrier);
 
     for (int i = 0; i < cfg.warmup; i++) {
         const CanKey8 *k = &bf_pool[i % BLOCK_FULL_POOL_SIZE];
@@ -2157,43 +2457,57 @@ int main(int argc, char **argv) {
     while (atomic_load_explicit(&c_d7b.writer_commits, memory_order_acquire) == 0ULL) {
         sched_yield();
     }
+    SubwindowProgress cd7b_sw;
+    int cd7b_sw_idx = 0, cd7b_sw_next = 0;
+    sw_init(&cd7b_sw, cfg.n_samples, &cd7b_sw_idx, &cd7b_sw_next);
     uint64_t cd7b_c0 = atomic_load_explicit(&c_d7b.writer_commits, memory_order_acquire);
-    uint64_t cd7b_hits = 0ULL, cd7b_cnt = 0ULL, cd7b_active = 0ULL;
+    uint64_t cd7b_sw_prev = cd7b_c0;
+    uint64_t cd7b_hits = 0ULL, cd7b_cnt = 0ULL;
+    size_t cd7b_hit_n = 0u, cd7b_cnt_n = 0u;
     uint64_t cd7b_seq_min = UINT64_MAX, cd7b_seq_max = 0ULL;
     for (int i = 0; i < cfg.n_samples; i++) {
-        if (atomic_load_explicit(&c_d7b.writer_active, memory_order_acquire) == 1) cd7b_active++;
         const CanKey8 *k = &bf_pool[i % BLOCK_FULL_POOL_SIZE];
         atomic_signal_fence(memory_order_seq_cst);
         uint64_t t0 = now_monotonic_raw_ns();
         IpsLookupResult r_bf = ips_c11_lookup_block_full(caches, k->can_id, k->d8, BENCH_NOW_NS);
         uint64_t t1 = now_monotonic_raw_ns();
         atomic_signal_fence(memory_order_seq_cst);
-        per_call_buf[i] = (double)(t1 - t0);
+        double dt = (double)(t1 - t0);
+        per_call_buf[i] = dt;
         if (r_bf.hit) {
             cd7b_hits++;
+            per_call_buf_a[cd7b_hit_n++] = dt;
             if (r_bf.committed_seq < cd7b_seq_min) cd7b_seq_min = r_bf.committed_seq;
             if (r_bf.committed_seq > cd7b_seq_max) cd7b_seq_max = r_bf.committed_seq;
         } else if (r_bf.contended) {
             cd7b_cnt++;
+            per_call_buf_b[cd7b_cnt_n++] = dt;
         }
         sink ^= r_bf.uses_left;
+        if (i + 1 == cd7b_sw_next) {
+            sw_record_tick(&cd7b_sw, i + 1, cfg.n_samples, &cd7b_sw_idx, &cd7b_sw_next, &cd7b_sw_prev, &c_d7b.writer_commits);
+        }
     }
     uint64_t cd7b_c1 = atomic_load_explicit(&c_d7b.writer_commits, memory_order_acquire);
+    sw_finalize(&cd7b_sw, cd7b_c1 - cd7b_c0);
     atomic_store_explicit(&c_d7b.stop_flag, 1, memory_order_release);
-    pthread_join(th_d7b, NULL);
-    pthread_barrier_destroy(&c_d7b.barrier);
+    CHECK_PTHREAD(pthread_join(th_d7b, NULL));
+    CHECK_PTHREAD(pthread_barrier_destroy(&c_d7b.barrier));
     g_seq = c_d7b.seq_end;
 
-    uint64_t cd7b_w_commits = cd7b_c1 - cd7b_c0;
     uint64_t cd7b_upd_obs = (cd7b_seq_max > cd7b_seq_min) ? (cd7b_seq_max - cd7b_seq_min) : 0ULL;
     int cd7b_distinct = (t1_cpu_observed >= 0 && c_d7b.t2_cpu_observed >= 0 && t1_cpu_observed != c_d7b.t2_cpu_observed);
-    int gate_cd7b = ((cd7b_hits + cd7b_cnt == (uint64_t)cfg.n_samples) &&
+    int gate_cd7b = ((!require_distinct || cd7b_distinct) &&
+                     (cd7b_hits + cd7b_cnt == (uint64_t)cfg.n_samples) &&
                      cd7b_hits > 0ULL &&
-                     cd7b_w_commits > 0ULL &&
-                     cd7b_active == (uint64_t)cfg.n_samples &&
+                     cd7b_sw.commits_total > 0ULL &&
+                     cd7b_sw.with_progress > 0 &&
                      cd7b_upd_obs > 0ULL);
     all_gates_passed &= gate_cd7b;
+    int all_distinct_verified = (integ_distinct && cpa_distinct && cd4_distinct && cd7a_distinct && cd7b_distinct);
     LatencyStats s_cd7b = compute_stats(per_call_buf, (size_t)cfg.n_samples);
+    LatencyStats s_cd7b_hit = compute_stats(per_call_buf_a, cd7b_hit_n);
+    LatencyStats s_cd7b_cnt = compute_stats(per_call_buf_b, cd7b_cnt_n);
     EnvelopeMisses m_cd7b = count_misses(per_call_buf, (size_t)cfg.n_samples,
         ENV_WIRE_D7_NS, ENV_HW0_D7_NS, ENV_HW2_D7_NS, ENV_HW10_D7_NS);
 
@@ -2240,7 +2554,7 @@ int main(int argc, char **argv) {
     size_t alloc_total  = alloc_l0_512 + alloc_caches + alloc_l1 + alloc_l2 + alloc_l3;
 
     /* ========================================================================
-     * Emit JSON Report (schema_version: "1.2")
+     * Emit JSON Report (schema_version: "1.3")
      * ======================================================================== */
     FILE *out = stdout;
     if (cfg.output_path) {
@@ -2252,7 +2566,7 @@ int main(int argc, char **argv) {
     }
 
     fprintf(out, "{\n");
-    fprintf(out, "  \"schema_version\": \"1.2\",\n");
+    fprintf(out, "  \"schema_version\": \"1.3\",\n");
     fprintf(out, "  \"generated_at_utc\": \"%s\",\n", utc_buf);
 
     fprintf(out, "  \"build_info\": {\n");
@@ -2288,14 +2602,18 @@ int main(int argc, char **argv) {
     fprintf(out, "    \"t2_cpu_requested\": %d,\n", core_t2);
     fprintf(out, "    \"t1_cpu_observed\": %d,\n", t1_cpu_observed);
     fprintf(out, "    \"t2_cpu_observed\": %d,\n", integ_t2_cpu);
-    fprintf(out, "    \"distinct_cores_verified\": %s,\n", integ_distinct ? "true" : "false");
+    fprintf(out, "    \"allow_single_core_override\": %s,\n", cfg.allow_single_core ? "true" : "false");
+    fprintf(out, "    \"distinct_cores_verified\": %s,\n", all_distinct_verified ? "true" : "false");
     fprintf(out, "    \"t1_sched_policy\": \"%s\",\n", sched_policy_name(actual_pol));
     fprintf(out, "    \"t1_sched_priority\": %d,\n", actual_sp.sched_priority);
     fprintf(out, "    \"rt_fifo_requested\": %d,\n", cfg.rt_fifo_req);
     fprintf(out, "    \"rt_fifo_active\": %s,\n", rt_fifo_active ? "true" : "false");
     fprintf(out, "    \"mlock_requested\": %s,\n", cfg.mlock_req ? "true" : "false");
     fprintf(out, "    \"mlock_active\": %s,\n", mlock_active ? "true" : "false");
-    fprintf(out, "    \"prefault_performed\": true,\n");
+    fprintf(out, "    \"prefault_summary\": { \"regions_touched\": %u, \"bytes_touched\": %llu, "
+                 "\"scope\": \"all_fixture_and_sample_buffers\", "
+                 "\"excludes_note\": \"Excludes pthread_create thread stacks and glibc/loader internal allocations unless mlockall(MCL_CURRENT|MCL_FUTURE) is active.\" },\n",
+            pf.regions_touched, (unsigned long long)pf.bytes_touched);
     fprintf(out, "    \"page_faults_minor_delta\": %ld,\n", pf_min_delta);
     fprintf(out, "    \"page_faults_major_delta\": %ld\n", pf_maj_delta);
     fprintf(out, "  },\n");
@@ -2355,11 +2673,11 @@ int main(int argc, char **argv) {
     fprintf(out, "    \"temporal_torn_read_errors\": %llu,\n", (unsigned long long)integ_temp_errs);
     fprintf(out, "    \"kv_torn_read_errors\": %llu,\n", (unsigned long long)integ_kv_errs);
     fprintf(out, "    \"kv_updates_observed\": %llu,\n", (unsigned long long)integ_kv_upd);
-    fprintf(out, "    \"writer_commits_during_reader\": %llu,\n", (unsigned long long)integ_w_commits);
-    fprintf(out, "    \"reader_iterations_while_writer_active\": %llu,\n", (unsigned long long)integ_r_active);
+    fprintf(out, "    "); print_subwindow_fields_json(out, &integ_sw); fprintf(out, ",\n");
     fprintf(out, "    \"t1_cpu_observed\": %d,\n", integ_t1_cpu);
     fprintf(out, "    \"t2_cpu_observed\": %d,\n", integ_t2_cpu);
-    fprintf(out, "    \"distinct_cores_verified\": %s\n", integ_distinct ? "true" : "false");
+    fprintf(out, "    \"distinct_cores_verified\": %s,\n", integ_distinct ? "true" : "false");
+    fprintf(out, "    \"gate_passed\": %s\n", integrity_ok ? "true" : "false");
     fprintf(out, "  },\n");
 
     fprintf(out, "  \"benchmarks\": {\n");
@@ -2442,11 +2760,10 @@ int main(int argc, char **argv) {
     fprintf(out, "      \"per_call_ns\": { \"n_samples\": %d, ", cfg.n_samples);
     print_stats_json(out, &s_cpa); fprintf(out, " },\n");
     fprintf(out, "      "); print_misses_json(out, &m_cpa); fprintf(out, ",\n");
-    fprintf(out, "      \"overlap\": { \"distinct_cores_verified\": %s, \"t1_cpu_observed\": %d, \"t2_cpu_observed\": %d, "
-                 "\"reader_iterations_while_writer_active\": %llu, \"writer_commits_during_reader\": %llu, "
-                 "\"updates_observed_by_reader\": %llu },\n",
-            cpa_distinct ? "true" : "false", t1_cpu_observed, c_pa.t2_cpu_observed,
-            (unsigned long long)cpa_active_iters, (unsigned long long)cpa_w_commits, (unsigned long long)cpa_upd_obs);
+    fprintf(out, "      \"overlap\": { \"distinct_cores_verified\": %s, \"t1_cpu_observed\": %d, \"t2_cpu_observed\": %d, ",
+            cpa_distinct ? "true" : "false", t1_cpu_observed, c_pa.t2_cpu_observed);
+    print_subwindow_fields_json(out, &cpa_sw);
+    fprintf(out, ", \"updates_observed_by_reader\": %llu },\n", (unsigned long long)cpa_upd_obs);
     fprintf(out, "      \"coverage\": { \"l3_available\": %llu, \"valid_partners_min\": %u, \"total_calls\": %d, \"gate_passed\": %s }\n",
             (unsigned long long)cpa_avail, (unsigned int)cpa_vp_min, cfg.n_samples, gate_cpa ? "true" : "false");
     fprintf(out, "    },\n");
@@ -2454,29 +2771,34 @@ int main(int argc, char **argv) {
     fprintf(out, "    \"contended_d4_miss_s512\": {\n");
     fprintf(out, "      \"per_call_ns\": { \"n_samples\": %d, ", cfg.n_samples);
     print_stats_json(out, &s_cd4); fprintf(out, " },\n");
+    fprintf(out, "      "); print_optional_stats_json(out, "per_call_full_path_ns", &s_cd4_full, cd4_full_n); fprintf(out, ",\n");
+    fprintf(out, "      "); print_optional_stats_json(out, "per_call_contended_early_exit_ns", &s_cd4_early, cd4_early_n); fprintf(out, ",\n");
     fprintf(out, "      "); print_misses_json(out, &m_cd4); fprintf(out, ",\n");
     fprintf(out, "      \"overlap\": { \"distinct_cores_verified\": %s, \"t1_cpu_observed\": %d, \"t2_cpu_observed\": %d, "
-                 "\"set_overlap_verified\": %s, \"reader_iterations_while_writer_active\": %llu, "
-                 "\"writer_commits_during_reader\": %llu, \"updates_observed_by_reader\": %llu, "
-                 "\"seqlock_contended_d4_prefix\": %llu, \"seqlock_contended_d4_allow\": %llu },\n",
+                 "\"set_overlap_verified\": %s, ",
             cd4_distinct ? "true" : "false", t1_cpu_observed, c_d4.t2_cpu_observed,
-            set_overlap_verified ? "true" : "false",
-            (unsigned long long)cd4_active, (unsigned long long)cd4_w_commits, (unsigned long long)cd4_upd_obs,
-            (unsigned long long)cd4_cnt_pref, (unsigned long long)cd4_cnt_allow);
-    fprintf(out, "      \"coverage\": { \"allow_hits\": %llu, \"l0_evals\": %llu, \"prefix_contended_early_exit\": %llu, \"total_calls\": %d, \"gate_passed\": %s }\n",
-            (unsigned long long)cd4_allow, (unsigned long long)cd4_l0, (unsigned long long)cd4_pref_fc, cfg.n_samples, gate_cd4 ? "true" : "false");
+            set_overlap_verified ? "true" : "false");
+    print_subwindow_fields_json(out, &cd4_sw);
+    fprintf(out, ", \"updates_observed_by_reader\": %llu, "
+                 "\"seqlock_contended_d4_prefix\": %llu, \"seqlock_contended_d4_allow\": %llu },\n",
+            (unsigned long long)cd4_upd_obs, (unsigned long long)cd4_cnt_pref, (unsigned long long)cd4_cnt_allow);
+    fprintf(out, "      \"coverage\": { \"block_prefix_hits\": %llu, \"allow_hits\": %llu, \"l0_evals\": %llu, \"prefix_contended_early_exit\": %llu, \"total_calls\": %d, \"gate_passed\": %s }\n",
+            (unsigned long long)cd4_bp_hits, (unsigned long long)cd4_allow, (unsigned long long)cd4_l0, (unsigned long long)cd4_pref_fc, cfg.n_samples, gate_cd4 ? "true" : "false");
     fprintf(out, "    },\n");
 
     fprintf(out, "    \"contended_d7_audit\": {\n");
     fprintf(out, "      \"per_call_ns\": { \"n_samples\": %d, ", cfg.n_samples);
     print_stats_json(out, &s_cd7a); fprintf(out, " },\n");
+    fprintf(out, "      "); print_optional_stats_json(out, "per_call_audit_completed_ns", &s_cd7a_aud, cd7a_aud_n); fprintf(out, ",\n");
+    fprintf(out, "      "); print_optional_stats_json(out, "per_call_contended_early_exit_ns", &s_cd7a_early, cd7a_early_n); fprintf(out, ",\n");
     fprintf(out, "      "); print_misses_json(out, &m_cd7a); fprintf(out, ",\n");
     fprintf(out, "      \"overlap\": { \"distinct_cores_verified\": %s, \"t1_cpu_observed\": %d, \"t2_cpu_observed\": %d, "
-                 "\"set_overlap_verified\": %s, \"reader_iterations_while_writer_active\": %llu, "
-                 "\"writer_commits_during_reader\": %llu, \"seqlock_contended\": %llu },\n",
+                 "\"set_overlap_verified\": %s, ",
             cd7a_distinct ? "true" : "false", t1_cpu_observed, c_d7a.t2_cpu_observed,
-            set_overlap_verified ? "true" : "false",
-            (unsigned long long)cd7a_active, (unsigned long long)cd7a_w_commits, (unsigned long long)cd7a_cnt);
+            set_overlap_verified ? "true" : "false");
+    print_subwindow_fields_json(out, &cd7a_sw);
+    fprintf(out, ", \"updates_observed_by_reader\": %llu, \"seqlock_contended\": %llu },\n",
+            (unsigned long long)cd7a_upd_obs, (unsigned long long)cd7a_cnt);
     fprintf(out, "      \"coverage\": { \"block_full_hits\": %llu, \"suffix_audits\": %llu, \"seqlock_contended\": %llu, \"total_calls\": %d, \"gate_passed\": %s }\n",
             (unsigned long long)cd7a_bf_hits, (unsigned long long)cd7a_audits, (unsigned long long)cd7a_cnt, cfg.n_samples, gate_cd7a ? "true" : "false");
     fprintf(out, "    },\n");
@@ -2484,12 +2806,14 @@ int main(int argc, char **argv) {
     fprintf(out, "    \"contended_d7_block_lookup\": {\n");
     fprintf(out, "      \"per_call_ns\": { \"n_samples\": %d, ", cfg.n_samples);
     print_stats_json(out, &s_cd7b); fprintf(out, " },\n");
+    fprintf(out, "      "); print_optional_stats_json(out, "per_call_hit_ns", &s_cd7b_hit, cd7b_hit_n); fprintf(out, ",\n");
+    fprintf(out, "      "); print_optional_stats_json(out, "per_call_contended_ns", &s_cd7b_cnt, cd7b_cnt_n); fprintf(out, ",\n");
     fprintf(out, "      "); print_misses_json(out, &m_cd7b); fprintf(out, ",\n");
-    fprintf(out, "      \"overlap\": { \"distinct_cores_verified\": %s, \"t1_cpu_observed\": %d, \"t2_cpu_observed\": %d, "
-                 "\"reader_iterations_while_writer_active\": %llu, \"writer_commits_during_reader\": %llu, "
-                 "\"updates_observed_by_reader\": %llu, \"seqlock_contended\": %llu },\n",
-            cd7b_distinct ? "true" : "false", t1_cpu_observed, c_d7b.t2_cpu_observed,
-            (unsigned long long)cd7b_active, (unsigned long long)cd7b_w_commits, (unsigned long long)cd7b_upd_obs, (unsigned long long)cd7b_cnt);
+    fprintf(out, "      \"overlap\": { \"distinct_cores_verified\": %s, \"t1_cpu_observed\": %d, \"t2_cpu_observed\": %d, ",
+            cd7b_distinct ? "true" : "false", t1_cpu_observed, c_d7b.t2_cpu_observed);
+    print_subwindow_fields_json(out, &cd7b_sw);
+    fprintf(out, ", \"updates_observed_by_reader\": %llu, \"seqlock_contended\": %llu },\n",
+            (unsigned long long)cd7b_upd_obs, (unsigned long long)cd7b_cnt);
     fprintf(out, "      \"coverage\": { \"block_full_hits\": %llu, \"seqlock_contended\": %llu, \"total_calls\": %d, \"gate_passed\": %s }\n",
             (unsigned long long)cd7b_hits, (unsigned long long)cd7b_cnt, cfg.n_samples, gate_cd7b ? "true" : "false");
     fprintf(out, "    }\n");
@@ -2507,6 +2831,8 @@ int main(int argc, char **argv) {
 
     if (mlock_active) munlockall();
     free(batch_buf);
+    free(per_call_buf_b);
+    free(per_call_buf_a);
     free(per_call_buf);
     free(traffic_u8);
     level3_destroy(l3_linear);

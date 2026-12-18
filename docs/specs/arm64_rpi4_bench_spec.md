@@ -1,6 +1,6 @@
 # Especificação Técnica — Caracterização C11 em ARMv8 / Raspberry Pi 4 (`rpi4-benchmark`)
 
-**Status:** Revisão v1.2 (pronta para implementação — pós-2ª auditoria externa)  
+**Status:** Revisão v1.3 (implementada e endurecida pós-auditoria de código)  
 **Branch alvo:** `rpi4-benchmark` (ramificada a partir de `main`, preservando a tag `v2.0` e todos os artefatos congelados)  
 **Escopo:** *Hardware targeting*, validação concorrente em modelo de memória fraco ARMv8 e caracterização temporal em C11 puro dos cinco núcleos críticos do CAN-IPS (`v2.0`) tendo a **Raspberry Pi 4 (BCM2711 / Cortex-A72, 64-bit OS `aarch64`)** como plataforma-alvo.
 
@@ -128,6 +128,7 @@ FLAGS_STAMP := $(BUILD_DIR)/.flags
   --core-t2 auto \
   --mlock 0 \
   --rt-fifo 0 \
+  [--allow-single-core] \
   --output v2/results/hw_bench/bench_<host>_<arch>.json
 ```
 
@@ -142,14 +143,16 @@ FLAGS_STAMP := $(BUILD_DIR)/.flags
 | `--core-t2 SPEC` | `auto` | Núcleo para a **Thread 2 (escritor único C11)**. `auto` escolhe o **penúltimo** CPU ID presente na máscara efetiva de `sched_getaffinity()` (distinto de `core-t1` quando houver `>= 2` CPUs). |
 | `--mlock 0\|1` | `0` | Quando `1`, realiza *prefault* de todos os buffers e tenta `mlockall(MCL_CURRENT \| MCL_FUTURE)`. Registra `mlock_active: true\|false` sem abortar caso falte `CAP_IPC_LOCK`. |
 | `--rt-fifo PRIO` | `0` | Quando `PRIO > 0` (ex.: `80`), tenta aplicar `SCHED_FIFO` com prioridade `PRIO` na Thread 1; se falhar por falta de privilégio (`CAP_SYS_NICE`), registra `rt_fifo_active: false` e mantém a política atual (tipicamente `SCHED_OTHER`). |
+| `--allow-single-core` | *(desligada)* | Permite executar em ambientes com `< 2` CPUs (ou `core-t1 == core-t2`) **estritamente** para *smoke tests* não-multicore; registra `allow_single_core_override: true` e é rejeitada por padrão pelo comparador. |
 | `--output PATH` | stdout | Caminho do relatório JSON de saída (com checagem de erro em `fopen`/`fflush`/`fclose`). |
 
-#### Regras de afinidade e escalonamento
+#### Regras de afinidade, escalonamento e tratamento de erros `pthread`
 - O harness consulta `sched_getaffinity(0, sizeof(mask), &mask)` em vez de assumir IDs contíguos `0..nproc-1` (seguro sob `cpuset`, containers ou CPUs offline).
+- **Exigência estrita multicore por padrão:** sem `--allow-single-core`, o executável exige `>= 2` CPUs disponíveis e `core-t1 != core-t2` (falhando com exit code `1` caso contrário). Todos os códigos de retorno de `pthread_setaffinity_np`, `pthread_create`, `pthread_join`, `pthread_barrier_init`, `pthread_barrier_wait` (aceitando `0` ou `PTHREAD_BARRIER_SERIAL_THREAD`) e `pthread_barrier_destroy` são verificados, encerrando com erro diagnóstico (`strerror(rc)`) em caso de falha.
 - Se o usuário passar um ID explícito ausente da máscara efetiva, o executável **falha com erro claro** (exit code `1`).
-- Nas bancadas `contended_*` e `integrity_2t`, tanto Thread 1 quanto Thread 2 chamam `sched_getcpu()` dentro da própria thread após `sched_setaffinity()` e registram `t1_cpu_observed`, `t2_cpu_observed` e `distinct_cores_verified = (t1_cpu != t2_cpu)` no JSON.
+- Nas bancadas `contended_*` e `integrity_2t`, tanto Thread 1 quanto Thread 2 chamam `sched_getcpu()` dentro da própria thread após `pthread_setaffinity_np()` e registram `t1_cpu_observed`, `t2_cpu_observed` e `distinct_cores_verified = (t1_cpu != t2_cpu)` no JSON. Sem `--allow-single-core`, `distinct_cores_verified == true` é **condição obrigatória** de `integrity_ok`, dos 4 gates `contended_*` e da validação no comparador.
 - O JSON registra explicitamente `t1_sched_policy` (`SCHED_OTHER`, `SCHED_FIFO`, etc.) e `t1_sched_priority`. Thread 1 é sempre referenciada como **leitor do caminho crítico** (não como thread RT *hard real-time* sob `SCHED_OTHER`).
-- **Pré-toque de páginas (*prefault*):** antes de `mlockall()` e antes de iniciar qualquer bancada cronometrada, todos os arrays de amostras, fixtures de tráfego e estruturas alocadas têm suas páginas tocadas (1 escrita a cada `sysconf(_SC_PAGESIZE)` bytes). `getrusage(RUSAGE_SELF, ...)` é lido antes e depois da suíte para registrar `page_faults_minor_delta` e `page_faults_major_delta`.
+- **Pré-toque de páginas (*prefault*) e cobertura transparente:** antes de `mlockall()` e antes de criar qualquer thread (estritamente *single-threaded*), todos os arrays de amostras, fixtures de tráfego e estruturas alocadas (`l0_s512`, `l0_s16384`, `caches`, `l1`, `l2`, `l3_attn`, `l3_linear`) têm suas páginas tocadas (1 acesso a cada `sysconf(_SC_PAGESIZE)` bytes; leitura *volatile* em regiões já zeradas contendo campos `_Atomic`, leitura+escrita nos demais buffers). O JSON registra `prefault_summary` (`regions_touched`, `bytes_touched`, `scope: "all_fixture_and_sample_buffers"` e nota explícita de que pilhas de threads criadas por `pthread_create` e alocações internas da `glibc`/loader permanecem fora desse escopo sem `mlockall`). `getrusage(RUSAGE_SELF, ...)` é lido antes e depois da suíte para registrar `page_faults_minor_delta` e `page_faults_major_delta`.
 
 ### 4.2 Dimensionamento das Estruturas e Fixtures Sintéticas Determinísticas
 
@@ -236,18 +239,19 @@ Toda bancada possui um **gate semântico obrigatório**: se o caminho pretendido
 #### E. Sequências Compostas sob Contenção Real de 2 Threads (4 bancadas)
 *(Medição pura de latência em Thread 1 sem verificações semânticas extras dentro do laço cronometrado, enquanto Thread 2 realiza escritas contínuas concorrentes em `core-t2` com `frame_seq` crescente.)*
 
-**Protocolo obrigatório de sincronização e sobreposição (todas as 4 bancadas):**
-1. Thread 2 entra em execução, fixa afinidade em `core-t2`, registra `t2_cpu_observed = sched_getcpu()`, grava `atomic_store_explicit(&writer_active, 1, memory_order_release)` e aguarda em `pthread_barrier_wait(&start_barrier)` junto com Thread 1 (após Thread 1 fixar `core-t1` e registrar `t1_cpu_observed`).
+**Protocolo obrigatório de sincronização, sobreposição e sub-distribuições puras (todas as 4 bancadas):**
+1. Thread 2 entra em execução, fixa afinidade em `core-t2`, registra `t2_cpu_observed = sched_getcpu()` e aguarda em `pthread_barrier_wait(&start_barrier)` junto com Thread 1 (após Thread 1 fixar `core-t1` e registrar `t1_cpu_observed`).
 2. Thread 2 permanece em laço contínuo de escrita **até** Thread 1 concluir todas as `W + N` iterações e sinalizar `atomic_store_explicit(&stop_flag, 1, memory_order_release)` (impedindo que Thread 2 termine antes da janela de medição de Thread 1).
-3. Thread 1 captura `c0 = atomic_load_explicit(&writer_commits, memory_order_acquire)` imediatamente ao entrar nas `N` iterações cronometradas (após warm-up) e `c1` imediatamente ao sair (antes de setar `stop_flag = 1`), e registra explicitamente **três níveis distintos**:
-   - **Concorrência ativa:** `distinct_cores_verified` (`t1_cpu != t2_cpu`), `reader_iterations_while_writer_active` (checagem atômica de `writer_active == 1`, gate `== N`) e `writer_commits_during_reader = c1 - c0` (gate `> 0`);
-   - **Sobreposição de acessos:** `updates_observed_by_reader` (diferença de `frame_seq` / `seq_ver` efetivamente observada por Thread 1 entre início e fim da janela, gate `> 0`) e `set_overlap_verified` (nas bancadas de cache com `K_miss` e `K_write` no mesmo `set_idx`);
+3. Para medir progresso **contínuo** do escritor ao longo de toda a janela (sem depender de uma flag tautológica `writer_active`), Thread 1 divide as `N` iterações cronometradas em `S = 20` sub-janelas iguais (ou `N` se `N < 20`), lê `writer_commits` nos contornos de cada sub-janela **fora** do trecho `t0..t1`, e registra explicitamente **três níveis distintos**:
+   - **Concorrência ativa:** `distinct_cores_verified` (`t1_cpu != t2_cpu`, obrigatório por padrão), `writer_commits_during_reader = c1 - c0` (gate `> 0`), `subwindows_total`, `subwindows_with_writer_progress` (gate `> 0`), `writer_commits_per_subwindow_min` e `writer_commits_per_subwindow_max`;
+   - **Sobreposição de acessos:** `updates_observed_by_reader` (diferença de `frame_seq` / `seq_ver` efetivamente observada por Thread 1 entre início e fim da janela, gate `> 0` em todas as 4 bancadas `contended_*`) e `set_overlap_verified` (nas bancadas de cache com `K_miss` e `K_write` no mesmo `set_idx`);
    - **Contenção observada no Seqlock:** `seqlock_contended_*` (reportada sem exigir mínimo arbitrário, pois depende da duração da janela e do escalonamento do SO).
+4. **Separação de sub-distribuições puras:** para evitar misturar saídas antecipadas *fail-closed* com o caminho completo nas razões `contended / isolated`, as bancadas `contended_d4_miss_s512`, `contended_d7_audit` e `contended_d7_block_lookup` mantêm `per_call_ns` (agregado operacional total de `N` amostras, usado para *deadline misses*) **e** emitem sub-distribuições separadas por ramo (com campos `null` quando `n_samples == 0`).
 
-19. `contended_phase_a` — T1 executa `path_phase_a` (`seq_t = BENCH_READER_SEQ_CEIL`, `ts_ns = BENCH_READER_TS_CEIL`); T2 executa continuamente `level2_t2_commit_and_precompute` + `level3_t2_commit_kv` nos 16 slots parceiros | Gate: `l3_available == N && valid_partners_min == 16 && writer_commits_during_reader > 0 && reader_iterations_while_writer_active == N && updates_observed_by_reader > 0`.
-20. `contended_d4_miss_s512` — T1 executa `path_d4_miss_s512` sobre `K_miss` (com `Level1PhaseAResult` e `L3PhaseAResult` pré-computados); T2 atualiza continuamente `K_write != K_miss` no **mesmo `set_idx`** de `Cache2_ALLOW` e `Cache2_BLOCK_PREFIX` (`set_overlap_verified == true`), além de `CanIdTripleBuf` e `PerIdKvTripleBuf`. Seguindo `level3_policy.py:604-610` e `747-748`, se `lookup_block_prefix` retornar `contended == 1`, a iteração encerra cedo (*fail-closed*) sem executar L0 (`prefix_contended_early_exit`); se apenas `lookup_allow` retornar `contended == 1`, o fluxo segue normalmente para L0 | Gate: `allow_hits == 0 && set_overlap_verified == true && (l0_evals + prefix_contended_early_exit == N) && l0_evals > 0 && writer_commits_during_reader > 0 && reader_iterations_while_writer_active == N && updates_observed_by_reader > 0`. Registra `seqlock_contended_d4_prefix` e `seqlock_contended_d4_allow`.
-21. `contended_d7_audit` — T1 executa `path_d7_audit` (`K_miss` em `Cache2_BLOCK_FULL`, estado prévio `cur_allow_hit = 1` / `expected_suffix`); T2 atualiza continuamente `K_write != K_miss` no **mesmo `set_idx`** de `Cache2_BLOCK_FULL` (`set_overlap_verified == true`). Se `lookup_block_full` retornar `contended == 1`, a iteração retorna imediatamente (*fail-closed*, sem auditar sufixo); caso contrário, executa `ips_pack_suffix24` e comparação de sufixo | Gate: `block_full_hits == 0 && set_overlap_verified == true && (suffix_audits + seqlock_contended_d7_audit == N) && suffix_audits > 0 && writer_commits_during_reader > 0 && reader_iterations_while_writer_active == N`.
-22. `contended_d7_block_lookup` — mede o caminho de bloqueio por assinatura completa sob contenção: T1 consulta continuamente o pool `K_hit` (`<= 64` chaves sem evicção) em `Cache2_BLOCK_FULL`; T2 atualiza continuamente essas mesmas entradas **in-place** com `uses_left = 65535u` e `expires_ns = BENCH_TTL_FAR_NS` (retorno imediato `BLOCK_D7`, sem auditoria de sufixo) | Gate: `(block_full_hits + seqlock_contended_d7_block == N) && block_full_hits > 0 && writer_commits_during_reader > 0 && reader_iterations_while_writer_active == N && updates_observed_by_reader > 0`.
+19. `contended_phase_a` — T1 executa `path_phase_a` (`seq_t = BENCH_READER_SEQ_CEIL`, `ts_ns = BENCH_READER_TS_CEIL`); T2 executa continuamente `level2_t2_commit_and_precompute` + `level3_t2_commit_kv` nos 16 slots parceiros | Gate: `distinct_cores_verified && l3_available == N && valid_partners_min == 16 && writer_commits_during_reader > 0 && subwindows_with_writer_progress > 0 && updates_observed_by_reader > 0`.
+20. `contended_d4_miss_s512` — T1 executa `path_d4_miss_s512` sobre `K_miss` (com `Level1PhaseAResult` e `L3PhaseAResult` pré-computados); T2 atualiza continuamente `K_write != K_miss` no **mesmo `set_idx`** de `Cache2_ALLOW` e `Cache2_BLOCK_PREFIX` (`set_overlap_verified == true`), além de `CanIdTripleBuf` e `PerIdKvTripleBuf`. Seguindo `level3_policy.py:604-610` e `747-748`, se `lookup_block_prefix` retornar `contended == 1`, a iteração encerra cedo (*fail-closed*) sem executar L0 (`per_call_contended_early_exit_ns`); se apenas `lookup_allow` retornar `contended == 1`, o fluxo segue normalmente para L0 (`per_call_full_path_ns`) | Gate: `distinct_cores_verified && block_prefix_hits == 0 && allow_hits == 0 && set_overlap_verified == true && (l0_evals + prefix_contended_early_exit == N) && l0_evals > 0 && writer_commits_during_reader > 0 && subwindows_with_writer_progress > 0 && updates_observed_by_reader > 0`. Registra `seqlock_contended_d4_prefix` e `seqlock_contended_d4_allow`.
+21. `contended_d7_audit` — T1 executa `path_d7_audit` (`K_miss` em `Cache2_BLOCK_FULL`, estado prévio `cur_allow_hit = 1` / `expected_suffix`); T2 atualiza continuamente `K_write != K_miss` no **mesmo `set_idx`** de `Cache2_BLOCK_FULL` (`set_overlap_verified == true`). Se `lookup_block_full` retornar `contended == 1`, a iteração retorna imediatamente (*fail-closed*, sem auditar sufixo → `per_call_contended_early_exit_ns`); caso contrário, executa `ips_pack_suffix24` e comparação de sufixo (`per_call_audit_completed_ns`). `updates_observed_by_reader` é medido somando `(delta seq_ver) >> 1` das 4 vias de `d7_set_idx` antes e depois da janela | Gate: `distinct_cores_verified && block_full_hits == 0 && set_overlap_verified == true && (suffix_audits + seqlock_contended_d7_audit == N) && suffix_audits > 0 && writer_commits_during_reader > 0 && subwindows_with_writer_progress > 0 && updates_observed_by_reader > 0`.
+22. `contended_d7_block_lookup` — mede o caminho de bloqueio por assinatura completa sob contenção: T1 consulta continuamente o pool `K_hit` (`<= 64` chaves sem evicção) em `Cache2_BLOCK_FULL`; T2 atualiza continuamente essas mesmas entradas **in-place** com `uses_left = 65535u` e `expires_ns = BENCH_TTL_FAR_NS` (retorno imediato `BLOCK_D7`, sem auditoria de sufixo), separando `per_call_hit_ns` e `per_call_contended_ns` | Gate: `distinct_cores_verified && (block_full_hits + seqlock_contended_d7_block == N) && block_full_hits > 0 && writer_commits_during_reader > 0 && subwindows_with_writer_progress > 0 && updates_observed_by_reader > 0`.
 
 ### 4.4 Política Estatística: Individual vs. Lotes Independentes
 
@@ -267,7 +271,7 @@ Alinhados exatamente com `SimConfigV2` em `v2/sim_can_v2.py:93-115` (`wire_budge
 | `code_hw_2us` | Orçamento com front-end rápido | `2 µs` | **`68 µs`** | `84 µs` | `36 µs` |
 | `code_hw_10us` | Orçamento conservador (Marco 3) | `10 µs` | **`60 µs`** | `76 µs` | `28 µs` |
 
-### 4.6 Contabilização de Memória e Esquema do Relatório JSON (`schema_version: "1.2"`)
+### 4.6 Contabilização de Memória e Esquema do Relatório JSON (`schema_version: "1.3"`)
 
 O relatório diferencia explicitamente três grandezas de memória (evitando a expressão ambígua "footprint exato"):
 - **`logical_bytes`:** tamanho lógico dos dados retornado pelas funções `*_memory_bytes()` de cada módulo C11 (sem o arredondamento de `aligned_alloc`);
@@ -278,7 +282,7 @@ O relatório diferencia explicitamente três grandezas de memória (evitando a e
 
 ```json
 {
-  "schema_version": "1.2",
+  "schema_version": "1.3",
   "generated_at_utc": "2026-12-17T23:00:00Z",
   "build_info": {
     "profile": "rpi4",
@@ -307,6 +311,7 @@ O relatório diferencia explicitamente três grandezas de memória (evitando a e
     "t2_cpu_requested": 2,
     "t1_cpu_observed": 3,
     "t2_cpu_observed": 2,
+    "allow_single_core_override": false,
     "distinct_cores_verified": true,
     "t1_sched_policy": "SCHED_OTHER",
     "t1_sched_priority": 0,
@@ -314,7 +319,12 @@ O relatório diferencia explicitamente três grandezas de memória (evitando a e
     "rt_fifo_active": false,
     "mlock_requested": false,
     "mlock_active": false,
-    "prefault_performed": true,
+    "prefault_summary": {
+      "regions_touched": 51,
+      "bytes_touched": 3600000,
+      "scope": "all_fixture_and_sample_buffers",
+      "excludes_note": "Excludes pthread_create thread stacks and glibc/loader internal allocations unless mlockall(MCL_CURRENT|MCL_FUTURE) is active."
+    },
     "page_faults_minor_delta": 0,
     "page_faults_major_delta": 0
   },
@@ -364,8 +374,12 @@ O relatório diferencia explicitamente três grandezas de memória (evitando a e
     "kv_torn_read_errors": 0,
     "kv_updates_observed": 42000,
     "writer_commits_during_reader": 310000,
-    "reader_iterations_while_writer_active": 200000,
-    "distinct_cores_verified": true
+    "subwindows_total": 20,
+    "subwindows_with_writer_progress": 20,
+    "writer_commits_per_subwindow_min": 14000,
+    "writer_commits_per_subwindow_max": 17000,
+    "distinct_cores_verified": true,
+    "gate_passed": true
   },
   "benchmarks": {
     "k_cache_allow": {
@@ -375,12 +389,17 @@ O relatório diferencia explicitamente três grandezas de memória (evitando a e
     },
     "contended_d7_audit": {
       "per_call_ns": { "n_samples": 50000, "mean_ns": 120.0, "p50_ns": 110.0, "p95_ns": 145.0, "p99_ns": 190.0, "p99_9_ns": 620.0, "max_ns": 4100.0 },
+      "per_call_audit_completed_ns": { "n_samples": 49996, "mean_ns": 120.0, "p50_ns": 110.0, "p95_ns": 145.0, "p99_ns": 190.0, "p99_9_ns": 620.0, "max_ns": 4100.0 },
+      "per_call_contended_early_exit_ns": { "n_samples": 4, "mean_ns": 95.0, "p50_ns": 92.0, "p95_ns": 108.0, "p99_ns": 109.0, "p99_9_ns": 110.0, "max_ns": 110.0 },
       "misses": { "wire_raw": 0, "code_hw_0us": 0, "code_hw_2us": 0, "code_hw_10us": 0 },
       "overlap": {
         "distinct_cores_verified": true,
         "set_overlap_verified": true,
-        "reader_iterations_while_writer_active": 50000,
         "writer_commits_during_reader": 210000,
+        "subwindows_total": 20,
+        "subwindows_with_writer_progress": 20,
+        "writer_commits_per_subwindow_min": 9500,
+        "writer_commits_per_subwindow_max": 11500,
         "updates_observed_by_reader": 18000,
         "seqlock_contended": 4
       },
@@ -423,7 +442,7 @@ bash v2/scripts/run_rpi4_bench.sh \
      - Executa `./v2/build/<profile>/build_bench_kernels` gravando `bench_<host>_<arch>_<profile>_run<r>.json`.
      - Encerra o monitor periódico e captura `throttled_after`.
 5. **Interpretação correta de `vcgencmd get_throttled`:**
-   - Salva os valores hexadecimais brutos `throttled_before_hex`, `throttled_after_hex` e a série temporal em `telemetry_<host>_<arch>_<profile>_run<r>.json`.
+   - Salva no `telemetry_<label>_<arch>_<profile>_run<r>.json` tanto os metadados de ambiente (`host`, `label`, `arch`, `kernel_release`, `os_pretty_name`, `gcc_version`, `profile`, `device_tree_model`, `cpu_implementer`, `cpu_part`, `cpu_model`, `cpu_governors` por CPU, `governor_all_performance`, `mlock_requested`, `rt_fifo_requested`) quanto os valores hexadecimais brutos `throttled_before_hex`, `throttled_after_hex` e a série temporal periódica.
    - Separa explicitamente **condições ativas no momento** (bits `0..3`, máscara `0xF`) de **flags históricas desde o boot** (bits `16..19`, máscara `0xF0000`).
    - Sinaliza `throttling_detected_during_run = true` **somente** se:
      - qualquer amostra periódica (ou `before`/`after`) tiver `(val & 0xF) != 0`, **ou**
@@ -434,10 +453,10 @@ bash v2/scripts/run_rpi4_bench.sh \
 ### 5.2 `v2/scripts/compare_arch_benchmarks.py`
 
 Script em biblioteca padrão Python 3 (zero dependência externa) que lê dois ou mais JSONs gerados por `bench_kernels` (suportando também agregação de múltiplas rodadas `run1..runM` por grupo via flag ou diretório):
-- Valida `schema_version == "1.2"`, `temporal_torn_read_errors == 0`, `kv_torn_read_errors == 0`, `kv_updates_observed > 0`, `gate_passed == true` em todas as 22 bancadas (incluindo `writer_commits_during_reader > 0` e `reader_iterations_while_writer_active == N` nas 4 bancadas `contended_*`) e `l0_s512_avg_depth_observed == 7.0` / `l0_s16384_avg_depth_observed == 10.0`;
+- Valida `schema_version == "1.3"`, `distinct_cores_verified == true` em `runtime_env`, `integrity_2t` e todas as 4 bancadas `contended_*` (a menos que `--allow-single-core` seja passado explicitamente), `prefault_summary.regions_touched > 0`, `temporal_torn_read_errors == 0`, `kv_torn_read_errors == 0`, `kv_updates_observed > 0`, `gate_passed == true` em todas as 22 bancadas, `writer_commits_during_reader > 0`, `subwindows_with_writer_progress > 0`, `updates_observed_by_reader > 0` em todas as 4 bancadas `contended_*`, consistência de `n_samples` entre `per_call_ns` e as sub-distribuições puras, e `l0_s512_avg_depth_observed == 7.0` / `l0_s16384_avg_depth_observed == 10.0`;
 - Exibe tabela Markdown comparativa de `per_call_ns` (`P50`, `P99`, `P99.9`, `Max`, razão `Alvo / Baseline`, mediana e intervalo `min..max` entre rodadas independentes, e *deadline misses* nos 4 envelopes `wire_raw`, `code_hw_0us`, `code_hw_2us`, `code_hw_10us`);
 - Exibe tabela separada de `batch_amortized_ns` para os 11 microkernels (claramente rotulada como custo amortizado de lote, não latência individual);
-- Exibe o fator de contenção (`contended_* / path_*` em `P99` e `Max`) e o status de `distinct_cores_verified` por arquitetura.
+- Exibe o fator de contenção comparando **sub-distribuições puras de caminho completo** contra o baseline isolado (excluindo saídas antecipadas *fail-closed*), mais uma tabela dedicada às sub-distribuições de caminho completo vs. saída antecipada.
 
 ---
 
@@ -473,6 +492,6 @@ Na branch `rpi4-benchmark`, o workflow `.github/workflows/ci.yml` mantém integr
 2. **Isolamento de perfis verificado:** compilar `PROFILE=native` e depois `PROFILE=rpi4` (ou `PROFILE=portable`) não reutiliza binários com flags antigas nem altera `v2/lib*.so` da raiz.
 3. **Higiene de memória do harness:** o alvo `make -C v2 PROFILE=<p> bench_kernels_asan` (compilado com `-fsanitize=address,undefined` em `v2/build/<p>/sanitizers/`) executa ponta a ponta sobre todas as **22 bancadas** com `0` erros de ASan, LeakSanitizer e UBSan, tanto localmente (`x86-64`) quanto no CI (`x86-64` e `ubuntu-24.04-arm`).
 4. **Integridade concorrente completa:** `temporal_torn_read_errors == 0`, `kv_torn_read_errors == 0` e `kv_updates_observed > 0` em `x86-64`, em hardware ARM64 nativo (`ubuntu-24.04-arm`, com microarquitetura registrada via `lscpu`/`/proc/cpuinfo`) e em `qemu-aarch64` (*smoke test* funcional/ABI).
-5. **Gates semânticos individuais das 22 bancadas:** `gate_passed == true` em cada bancada conforme seu contrato específico na Seção 4.3 (por exemplo: hit em `Cache2_ALLOW` em `path_d4_fast_hit`; miss em `Cache2_ALLOW` em `path_d4_miss_*`; miss em `Cache2_BLOCK_FULL` com auditoria de sufixo em `path_d7_audit`; hit ou `contended` sem auditoria de sufixo em `contended_d7_block_lookup`; `100%` dos commits aceitos em `k_l2_c_*` e `k_l3_c_*`; `valid_partners_min == 16` em `k_l3_a_*`/`path_phase_a`/`contended_phase_a`; `l0_s512_avg_depth_observed == 7.0` e `l0_s16384_avg_depth_observed == 10.0`; além de `writer_commits_during_reader > 0`, `reader_iterations_while_writer_active == N` e `set_overlap_verified == true` onde aplicável nas bancadas `contended_*`).
+5. **Gates semânticos individuais das 22 bancadas:** `gate_passed == true` em cada bancada conforme seu contrato específico na Seção 4.3 (por exemplo: hit em `Cache2_ALLOW` em `path_d4_fast_hit`; miss em `Cache2_ALLOW` em `path_d4_miss_*`; miss em `Cache2_BLOCK_FULL` com auditoria de sufixo em `path_d7_audit`; hit ou `contended` sem auditoria de sufixo em `contended_d7_block_lookup`; `100%` dos commits aceitos em `k_l2_c_*` e `k_l3_c_*`; `valid_partners_min == 16` em `k_l3_a_*`/`path_phase_a`/`contended_phase_a`; `l0_s512_avg_depth_observed == 7.0` e `l0_s16384_avg_depth_observed == 10.0`; além de `distinct_cores_verified == true`, `writer_commits_during_reader > 0`, `subwindows_with_writer_progress > 0`, `updates_observed_by_reader > 0` e `set_overlap_verified == true` onde aplicável nas bancadas `contended_*`).
 6. **Validação do script RPi 4:** `bash -n v2/scripts/run_rpi4_bench.sh` sem erros e dry-run completo com `--profile native --runs 2 --samples 5000` gerando JSONs e arquivos de telemetria válidos.
 7. **Baseline `x86-64` coletado:** 3 rodadas independentes gravadas em `v2/results/hw_bench/` no host local para comparação imediata assim que as rodadas da Raspberry Pi 4 física forem coletadas.

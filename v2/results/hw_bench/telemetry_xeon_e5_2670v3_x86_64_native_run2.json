@@ -1,0 +1,28 @@
+{
+  "host": "sandbox",
+  "label": "xeon_e5_2670v3",
+  "arch": "x86_64",
+  "kernel_release": "7.3.8-arch1-1",
+  "os_pretty_name": "Archcraft",
+  "gcc_version": "gcc (GCC) 16.2.1 20260810",
+  "profile": "native",
+  "device_tree_model": "unavailable",
+  "cpu_implementer": "unavailable",
+  "cpu_part": "unavailable",
+  "cpu_model": "Intel(R) Xeon(R) CPU E5-2670 v3 @ 2.30GHz",
+  "cpu_governors": [{"cpu": "cpu0", "governor": "schedutil"}, {"cpu": "cpu10", "governor": "schedutil"}, {"cpu": "cpu11", "governor": "schedutil"}, {"cpu": "cpu12", "governor": "schedutil"}, {"cpu": "cpu13", "governor": "schedutil"}, {"cpu": "cpu14", "governor": "schedutil"}, {"cpu": "cpu15", "governor": "schedutil"}, {"cpu": "cpu16", "governor": "schedutil"}, {"cpu": "cpu17", "governor": "schedutil"}, {"cpu": "cpu18", "governor": "schedutil"}, {"cpu": "cpu19", "governor": "schedutil"}, {"cpu": "cpu1", "governor": "schedutil"}, {"cpu": "cpu20", "governor": "schedutil"}, {"cpu": "cpu21", "governor": "schedutil"}, {"cpu": "cpu22", "governor": "schedutil"}, {"cpu": "cpu23", "governor": "schedutil"}, {"cpu": "cpu2", "governor": "schedutil"}, {"cpu": "cpu3", "governor": "schedutil"}, {"cpu": "cpu4", "governor": "schedutil"}, {"cpu": "cpu5", "governor": "schedutil"}, {"cpu": "cpu6", "governor": "schedutil"}, {"cpu": "cpu7", "governor": "schedutil"}, {"cpu": "cpu8", "governor": "schedutil"}, {"cpu": "cpu9", "governor": "schedutil"}],
+  "governor_all_performance": false,
+  "mlock_requested": false,
+  "rt_fifo_requested": 0,
+  "run": 2,
+  "vcgencmd_available": false,
+  "throttled_before_hex": "unavailable",
+  "throttled_after_hex": "unavailable",
+  "prior_boot_sticky_flags_hex": "0x0",
+  "throttling_detected_during_run": false,
+  "temp_max_c": null,
+  "freq_min_hz": null,
+  "freq_max_hz": null,
+  "samples": [
+  ]
+}
