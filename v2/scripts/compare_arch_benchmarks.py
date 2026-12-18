@@ -54,16 +54,14 @@ def _check_subwindows(obj: Dict[str, Any], label: str, errors: List[str]) -> Non
     sw_prog = obj.get("subwindows_with_writer_progress")
     if not (isinstance(sw_tot, int) and sw_tot > 0):
         errors.append(f"{label} subwindows_total={sw_tot!r} <= 0")
-    if not (isinstance(sw_prog, int) and sw_prog > 0):
-        errors.append(f"{label} subwindows_with_writer_progress={sw_prog!r} <= 0")
-    elif isinstance(sw_tot, int) and sw_prog > sw_tot:
-        errors.append(f"{label} subwindows_with_writer_progress={sw_prog} > subwindows_total={sw_tot}")
+    if not (isinstance(sw_prog, int) and isinstance(sw_tot, int) and sw_tot > 0 and sw_prog == sw_tot):
+        errors.append(f"{label} subwindows_with_writer_progress={sw_prog!r} != subwindows_total={sw_tot!r}")
     sw_min = obj.get("writer_commits_per_subwindow_min")
     sw_max = obj.get("writer_commits_per_subwindow_max")
-    if not (isinstance(sw_min, int) and sw_min >= 0):
-        errors.append(f"{label} writer_commits_per_subwindow_min={sw_min!r}")
-    if not (isinstance(sw_max, int) and sw_max >= 0):
-        errors.append(f"{label} writer_commits_per_subwindow_max={sw_max!r}")
+    if not (isinstance(sw_min, int) and sw_min > 0):
+        errors.append(f"{label} writer_commits_per_subwindow_min={sw_min!r} <= 0")
+    if not (isinstance(sw_max, int) and sw_max > 0):
+        errors.append(f"{label} writer_commits_per_subwindow_max={sw_max!r} <= 0")
     elif isinstance(sw_min, int) and sw_max < sw_min:
         errors.append(f"{label} writer_commits_per_subwindow_max={sw_max} < min={sw_min}")
 

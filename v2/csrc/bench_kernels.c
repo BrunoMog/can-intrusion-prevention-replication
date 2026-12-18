@@ -47,6 +47,7 @@
 #define L3_NUM_PARTNERS         16
 #define QUOTA_REFRESH_BLOCK     16384
 #define PROGRESS_SUBWINDOWS     20
+#define PROGRESS_MIN_ITERS_SW   250
 
 #define CHECK_PTHREAD(call) do { \
     int _pt_rc = (call); \
@@ -198,7 +199,9 @@ static void prefault_spsc_ring(PrefaultTracker *pt, IpsSpscRing *r, size_t page_
 
 static void sw_init(SubwindowProgress *sw, int total_iters, int *out_idx, int *out_next_end) {
     memset(sw, 0, sizeof(*sw));
-    sw->total = (total_iters >= PROGRESS_SUBWINDOWS) ? PROGRESS_SUBWINDOWS : (total_iters > 0 ? total_iters : 1);
+    int by_size = total_iters / PROGRESS_MIN_ITERS_SW;
+    if (by_size < 1) by_size = 1;
+    sw->total = (by_size < PROGRESS_SUBWINDOWS) ? by_size : PROGRESS_SUBWINDOWS;
     sw->commits_min = UINT64_MAX;
     *out_idx = 0;
     *out_next_end = (int)(((int64_t)1 * (int64_t)total_iters) / (int64_t)sw->total);
@@ -1478,7 +1481,8 @@ int main(int argc, char **argv) {
                         integ_kv_errs == 0ULL &&
                         integ_kv_upd > 0ULL &&
                         integ_sw.commits_total > 0ULL &&
-                        integ_sw.with_progress > 0 &&
+                        integ_sw.with_progress == integ_sw.total &&
+                        integ_sw.commits_min > 0ULL &&
                         (!require_distinct || integ_distinct));
 
     /* ========================================================================
@@ -2211,7 +2215,8 @@ int main(int argc, char **argv) {
                     cpa_avail == (uint64_t)cfg.n_samples &&
                     cpa_vp_min == L3_NUM_PARTNERS &&
                     cpa_sw.commits_total > 0ULL &&
-                    cpa_sw.with_progress > 0 &&
+                    cpa_sw.with_progress == cpa_sw.total &&
+                    cpa_sw.commits_min > 0ULL &&
                     cpa_upd_obs > 0ULL);
     all_gates_passed &= gate_cpa;
     LatencyStats s_cpa = compute_stats(per_call_buf, (size_t)cfg.n_samples);
@@ -2326,7 +2331,8 @@ int main(int argc, char **argv) {
                     (cd4_l0 + cd4_pref_fc == (uint64_t)cfg.n_samples) &&
                     cd4_l0 > 0ULL &&
                     cd4_sw.commits_total > 0ULL &&
-                    cd4_sw.with_progress > 0 &&
+                    cd4_sw.with_progress == cd4_sw.total &&
+                    cd4_sw.commits_min > 0ULL &&
                     cd4_upd_obs > 0ULL);
     all_gates_passed &= gate_cd4;
     LatencyStats s_cd4 = compute_stats(per_call_buf, (size_t)cfg.n_samples);
@@ -2423,7 +2429,8 @@ int main(int argc, char **argv) {
                      (cd7a_audits + cd7a_cnt == (uint64_t)cfg.n_samples) &&
                      cd7a_audits > 0ULL &&
                      cd7a_sw.commits_total > 0ULL &&
-                     cd7a_sw.with_progress > 0 &&
+                     cd7a_sw.with_progress == cd7a_sw.total &&
+                     cd7a_sw.commits_min > 0ULL &&
                      cd7a_upd_obs > 0ULL);
     all_gates_passed &= gate_cd7a;
     LatencyStats s_cd7a = compute_stats(per_call_buf, (size_t)cfg.n_samples);
@@ -2501,7 +2508,8 @@ int main(int argc, char **argv) {
                      (cd7b_hits + cd7b_cnt == (uint64_t)cfg.n_samples) &&
                      cd7b_hits > 0ULL &&
                      cd7b_sw.commits_total > 0ULL &&
-                     cd7b_sw.with_progress > 0 &&
+                     cd7b_sw.with_progress == cd7b_sw.total &&
+                     cd7b_sw.commits_min > 0ULL &&
                      cd7b_upd_obs > 0ULL);
     all_gates_passed &= gate_cd7b;
     int all_distinct_verified = (integ_distinct && cpa_distinct && cd4_distinct && cd7a_distinct && cd7b_distinct);
